@@ -94,6 +94,28 @@ Terminal::emit_bell()
         g_signal_emit(m_terminal, signals[SIGNAL_BELL], 0);
 }
 
+/* Emit a "tilix-bell" signal with params string "level[;fade=ms][;msg=text]". */
+void
+Terminal::emit_tilix_bell(std::string const& params)
+{
+        _vte_debug_print(vte::debug::category::SIGNALS, "Emitting `tilix-bell' params=%s", params.c_str());
+        g_signal_emit(m_terminal, signals[SIGNAL_TILIX_BELL], 0, params.c_str());
+}
+
+void
+Terminal::emit_tilix_fold_start(std::string const& params)
+{
+        _vte_debug_print(vte::debug::category::SIGNALS, "Emitting `tilix-fold-start' params=%s", params.c_str());
+        g_signal_emit(m_terminal, signals[SIGNAL_TILIX_FOLD_START], 0, params.c_str());
+}
+
+void
+Terminal::emit_tilix_fold_end(std::string const& params)
+{
+        _vte_debug_print(vte::debug::category::SIGNALS, "Emitting `tilix-fold-end' params=%s", params.c_str());
+        g_signal_emit(m_terminal, signals[SIGNAL_TILIX_FOLD_END], 0, params.c_str());
+}
+
 /* Emit a "resize-window" signal.  (Grid size.) */
 void
 Terminal::emit_resize_window(guint columns,
@@ -155,6 +177,32 @@ Terminal::clear_screen()
 {
         maybe_retreat_cursor();
 
+        /* ED 2 normally ignores scrolling region margins and clears the whole
+         * screen by appending blank rows.  When a fold viewport is active we
+         * instead clear only the fold's rows in-place so that content above the
+         * fold header is not disturbed. */
+        if (m_fold_viewport_active && m_screen == &m_normal_screen) {
+                long vp_top = fold_viewport_top_rel();
+                long abs_top = m_screen->insert_delta + vp_top;
+                long abs_bottom = m_screen->insert_delta + m_row_count - 1;
+                for (auto i = abs_top; i <= abs_bottom; i++) {
+                        if (long(m_screen->row_data->next()) > i) {
+                                auto rowdata = m_screen->row_data->index_writable(i);
+                                if (rowdata) {
+                                        _vte_row_data_shrink(rowdata, 0);
+                                        _vte_row_data_fill(rowdata, &m_color_defaults, m_column_count);
+                                        set_hard_wrapped(i);
+                                        rowdata->attr.bidi_flags = get_bidi_flags();
+                                }
+                        }
+                }
+                /* Home cursor to fold origin (DECOM is on, so set_cursor_coords(0,0) is correct). */
+                set_cursor_coords(0, 0);
+                invalidate_rows(abs_top, abs_bottom);
+                m_text_deleted_flag = TRUE;
+                return;
+        }
+
         auto row = get_xterm_cursor_row();
         auto initial = m_screen->row_data->next();
 	/* Add a new screen's worth of rows. */
@@ -204,12 +252,19 @@ Terminal::clear_current_line()
 void
 Terminal::clear_above_current()
 {
+        /* When a fold viewport is active, clamp the clear boundary to the fold's
+         * first content row so content above the fold header is not disturbed. */
+        long abs_top = m_screen->insert_delta;
+        if (m_fold_viewport_active && m_screen == &m_normal_screen) {
+                long fold_abs = m_fold_viewport_top_abs;
+                if (fold_abs > abs_top) abs_top = fold_abs;
+        }
         /* Make the line just above the writable area hard wrapped. */
-        if (m_screen->insert_delta > long(m_screen->row_data->delta())) {
-                set_hard_wrapped(m_screen->insert_delta - 1);
+        if (abs_top > long(m_screen->row_data->delta())) {
+                set_hard_wrapped(abs_top - 1);
         }
         /* Clear data in all the writable rows above (excluding) the cursor's. */
-        for (auto i = m_screen->insert_delta; i < m_screen->cursor.row; i++) {
+        for (auto i = abs_top; i < m_screen->cursor.row; i++) {
                 if (long(m_screen->row_data->next()) > i) {
 			/* Get the data for the row we're erasing. */
                         auto rowdata = m_screen->row_data->index_writable(i);
@@ -224,7 +279,7 @@ Terminal::clear_above_current()
 	}
         /* Repaint the cleared area. No need to extend, set_hard_wrapped() took care of
          * invalidating the context lines if necessary. */
-        invalidate_rows(m_screen->insert_delta, m_screen->cursor.row - 1);
+        invalidate_rows(abs_top, m_screen->cursor.row - 1);
 	/* We've modified the display.  Make a note of it. */
         m_text_deleted_flag = TRUE;
 }
@@ -550,6 +605,8 @@ append_attr_sgr_params(VteCellAttr const& attr,
         }
         if (attr.blink())
                 builder.append_param(VTE_SGR_SET_BLINK);
+        if (attr.blink_rapid())
+                builder.append_param(VTE_SGR_SET_BLINK_RAPID);
         if (attr.reverse())
                 builder.append_param(VTE_SGR_SET_REVERSE);
         if (attr.invisible())
@@ -833,7 +890,9 @@ Terminal::set_cursor_row(vte::grid::row_t row)
                 top_row = m_scrolling_region.top();
                 bottom_row = m_scrolling_region.bottom();
         } else {
-                top_row = 0;
+                /* When a fold viewport is active, offset absolute cursor positioning
+                 * so the app's row 0 maps to the fold's first content row. */
+                top_row = m_fold_viewport_active && m_screen == &m_normal_screen ? fold_viewport_top_rel() : 0;
                 bottom_row = m_row_count - 1;
         }
         row += top_row;
@@ -2036,10 +2095,43 @@ Terminal::urxvt_extension(vte::parser::Sequence const& seq,
                           vte::parser::StringTokeniser::const_iterator const& endtoken) noexcept
 try
 {
-        if (!enable_legacy_osc777())
+        if (token == endtoken)
                 return;
 
-        if (token == endtoken)
+        auto const cmd = *token;
+
+        // tilix extensions are handled regardless of enable-legacy-osc777
+        if (cmd == "tilix-bell") {
+                std::string params;
+                while (++token != endtoken) {
+                        if (!params.empty()) params += ";";
+                        params += std::string{*token};
+                }
+                emit_tilix_bell(params);
+                return;
+        }
+
+        if (cmd == "tilix-fold-start") {
+                std::string params;
+                while (++token != endtoken) {
+                        if (!params.empty()) params += ";";
+                        params += std::string{*token};
+                }
+                on_fold_start(params);
+                return;
+        }
+
+        if (cmd == "tilix-fold-end") {
+                std::string params;
+                while (++token != endtoken) {
+                        if (!params.empty()) params += ";";
+                        params += std::string{*token};
+                }
+                on_fold_end(params);
+                return;
+        }
+
+        if (!enable_legacy_osc777())
                 return;
 
         auto maybe_set_termprop_void = [&](int prop,
@@ -2074,7 +2166,6 @@ try
                 }
         };
 
-        auto const cmd = *token;
         if (cmd == "precmd") {
                 maybe_set_termprop_void(VTE_PROPERTY_ID_SHELL_PRECMD);
 
@@ -6530,7 +6621,7 @@ Terminal::DSR_ECMA(vte::parser::Sequence const& seq)
                         left = m_scrolling_region.left();
                         right = m_scrolling_region.right();
                 } else {
-                        top = 0;
+                        top = m_fold_viewport_active && m_screen == &m_normal_screen ? fold_viewport_top_rel() : 0;
                         bottom = m_row_count - 1;
                         left = 0;
                         right = m_column_count - 1;
@@ -6582,7 +6673,7 @@ Terminal::DSR_DEC(vte::parser::Sequence const& seq)
                         left = m_scrolling_region.left();
                         right = m_scrolling_region.right();
                 } else {
-                        top = 0;
+                        top = m_fold_viewport_active && m_screen == &m_normal_screen ? fold_viewport_top_rel() : 0;
                         bottom = m_row_count - 1;
                         left = 0;
                         right = m_column_count - 1;

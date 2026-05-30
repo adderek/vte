@@ -262,30 +262,320 @@ Terminal::scroll_delta_pixel() const
         return round(m_screen->scroll_delta * m_cell_height);
 }
 
+/* Count hidden (folded) rows in the half-open range [from, to). */
+long
+Terminal::hidden_rows_in_range(vte::grid::row_t from, vte::grid::row_t to) const noexcept
+{
+        if ((m_folds.empty() && m_fold_history.empty()) || from >= to) return 0;
+        long hidden = 0;
+        auto count_hidden = [&](FoldSection const& f) {
+                if (!f.collapsed || f.end_row < 0) return;
+                auto h_start = std::max(f.header_row + 1, from);
+                auto h_end   = std::min(f.end_row, to);
+                if (h_start < h_end) hidden += h_end - h_start;
+        };
+        for (auto const& [id, fold] : m_folds) count_hidden(fold);
+        for (auto const& fold : m_fold_history) count_hidden(fold);
+        return hidden;
+}
+
+/* Count hidden rows from ring start up to (but not including) row. */
+long
+Terminal::hidden_rows_before(vte::grid::row_t row) const noexcept
+{
+        return hidden_rows_in_range(m_screen->row_data->delta(), row);
+}
+
+/* Return true if row is inside a collapsed fold (not the header, not the end). */
+bool
+Terminal::is_row_hidden(vte::grid::row_t row) const noexcept
+{
+        if (m_folds.empty() && m_fold_history.empty()) return false;
+        auto check_fold = [row](FoldSection const& f) {
+                return f.collapsed && f.end_row >= 0 &&
+                       row > f.header_row && row < f.end_row;
+        };
+        for (auto const& [id, fold] : m_folds)
+                if (check_fold(fold)) return true;
+        for (auto const& fold : m_fold_history)
+                if (check_fold(fold)) return true;
+        return false;
+}
+
+/*
+ * Map a visual row offset (from ring start, skipping hidden rows) to a physical
+ * absolute row. Uses binary search, O(F * log N).
+ */
+vte::grid::row_t
+Terminal::vis_to_phys(long visual_offset) const noexcept
+{
+        if (m_folds.empty())
+                return m_screen->row_data->delta() + visual_offset;
+
+        auto const ring_start = m_screen->row_data->delta();
+        vte::grid::row_t lo = ring_start;
+        vte::grid::row_t hi = m_screen->insert_delta + m_row_count;
+        while (lo < hi) {
+                vte::grid::row_t mid = lo + (hi - lo) / 2;
+                long vis = (mid - ring_start) - hidden_rows_in_range(ring_start, mid);
+                if (vis < visual_offset)
+                        lo = mid + 1;
+                else
+                        hi = mid;
+        }
+        /* Skip over any hidden rows the binary search landed on. */
+        vte::grid::row_t limit = m_screen->insert_delta + m_row_count;
+        while (lo < limit && is_row_hidden(lo))
+                ++lo;
+        return lo;
+}
+
+/* Push fold-adjusted (or full) PTY winsize without touching m_row_count.
+ * When a fold viewport is active the app sees only the rows below the fold
+ * header; otherwise the full grid size is reported. */
+void
+Terminal::apply_fold_pty_size() noexcept
+{
+        if (!pty()) return;
+        long rows = m_row_count;
+        if (m_fold_viewport_active) {
+                long vp_top = fold_viewport_top_rel();
+                if (vp_top < 0) vp_top = 0;
+                rows = m_row_count - vp_top;
+                if (rows < 1) rows = 1;
+        }
+        /* Skip TIOCSWINSZ if nothing changed — avoids redundant SIGWINCH. */
+        if (rows == m_fold_pty_reported_rows) return;
+        m_fold_pty_reported_rows = rows;
+        pty()->set_size(rows, m_column_count,
+                        m_cell_height_unscaled, m_cell_width_unscaled);
+}
+
+/* Handle OSC 777;tilix-fold-start;... */
+void
+Terminal::on_fold_start(std::string const& raw_params)
+{
+        std::string id, title;
+        bool collapsed = false;
+        /* cursor.row is the absolute row in the ring buffer. */
+        auto const abs_row = m_screen->cursor.row;
+
+        /* Parse key=value pairs. */
+        std::string::size_type pos = 0;
+        while (pos < raw_params.size()) {
+                auto sep = raw_params.find(';', pos);
+                auto kv = (sep == std::string::npos) ? raw_params.substr(pos) : raw_params.substr(pos, sep - pos);
+                pos = (sep == std::string::npos) ? raw_params.size() : sep + 1;
+                auto eq = kv.find('=');
+                if (eq == std::string::npos) continue;
+                auto key = kv.substr(0, eq);
+                auto val = kv.substr(eq + 1);
+                if (key == "id")    id = val;
+                else if (key == "title") title = val;
+                else if (key == "state") collapsed = (val == "1");
+        }
+
+        if (id.empty()) return;
+
+        /* If a fold with this ID already exists, defer overwrite until fold-end
+         * so the old fold's hidden rows stay hidden. Store new start params. */
+        auto existing = m_folds.find(id);
+        if (existing != m_folds.end()) {
+                m_pending_folds[id].id          = id;
+                m_pending_folds[id].title       = title;
+                m_pending_folds[id].header_row  = abs_row;
+                m_pending_folds[id].start_insert_delta = m_screen->insert_delta;
+                m_pending_folds[id].collapsed   = collapsed;
+                emit_tilix_fold_start(raw_params + ";row=" + std::to_string(abs_row));
+                return;
+        }
+
+        FoldSection section;
+        section.id          = id;
+        section.title       = title;
+        section.header_row  = abs_row;
+        section.start_insert_delta = m_screen->insert_delta;
+        section.collapsed   = collapsed;
+        section.end_row     = -1;
+        m_folds[id] = section;
+
+        /* Activate fold viewport: offset absolute cursor positioning (CUP etc.)
+         * so the app's (0,0) maps to the fold's first content row.  Simple
+         * streaming output (no CUP) is unaffected and flows normally into
+         * scrollback.  No scrolling-region restriction is applied because a
+         * restricted region discards scrolled-out rows instead of preserving
+         * them in history when top > 0. */
+        if (!collapsed) {
+                m_fold_viewport_active = true;
+                m_fold_viewport_top_abs = abs_row + 1;
+                /* Do NOT push a fold-adjusted winsize here: the fold header may be
+                 * near the terminal bottom (e.g. row 49 of 50), giving the app only
+                 * 1 visible row.  Instead, keep the current full-screen PTY size and
+                 * let scroll_text_up send SIGWINCH dynamically as output scrolls the
+                 * fold header toward the top of the screen. */
+                m_fold_pty_size_override = true;
+        }
+
+        /* Emit signal with row augmented into params. */
+        emit_tilix_fold_start(raw_params + ";row=" + std::to_string(abs_row));
+}
+
+/* Handle OSC 777;tilix-fold-end;... */
+void
+Terminal::on_fold_end(std::string const& raw_params)
+{
+        std::string id, summary;
+
+        std::string::size_type pos = 0;
+        while (pos < raw_params.size()) {
+                auto sep = raw_params.find(';', pos);
+                auto kv = (sep == std::string::npos) ? raw_params.substr(pos) : raw_params.substr(pos, sep - pos);
+                pos = (sep == std::string::npos) ? raw_params.size() : sep + 1;
+                auto eq = kv.find('=');
+                if (eq == std::string::npos) continue;
+                auto key = kv.substr(0, eq);
+                auto val = kv.substr(eq + 1);
+                if (key == "id")      id = val;
+                else if (key == "summary") summary = val;
+        }
+
+        if (id.empty()) return;
+        auto it = m_folds.find(id);
+        if (it == m_folds.end()) return;
+
+        auto& fold = it->second;
+
+        /* Check if a pending start for this ID exists (deferred from fold-start
+         * because the ID was in use). If so, archive the current fold to
+         * m_fold_history (so its header/hidden rows persist) and swap in the
+         * new one. */
+        auto pending = m_pending_folds.find(id);
+        if (pending != m_pending_folds.end()) {
+                /* Archive the old fold before overwriting. */
+                if (fold.end_row >= 0) {
+                        m_fold_history.push_back(fold);
+                }
+                fold = pending->second;
+                m_pending_folds.erase(pending);
+                /* Emit a fold-start signal so D layer picks up the new header_row. */
+                emit_tilix_fold_start("id=" + id + ";title=" + fold.title +
+                                      ";state=" + (fold.collapsed ? "1" : "0") +
+                                      ";row=" + std::to_string(fold.header_row));
+        }
+
+        /* end_row is the last row the command wrote to.  The naive
+         * insert_delta + cursor.row is wrong when cursor-movement escape
+         * sequences (CUP, CUU, CUD) moved the cursor between start and end.
+         * Account for rows that definitely scrolled: even if cursor was
+         * moved backward, insert_delta only advances on actual output. */
+        auto const cursor_row = m_screen->cursor.row;
+        auto const scrolled   = m_screen->insert_delta - fold.start_insert_delta;
+        auto const end_row    = std::max(cursor_row, fold.header_row + scrolled);
+
+        fold.end_row = end_row;
+        fold.summary = summary;
+
+        /* Deactivate fold viewport and restore full PTY winsize. */
+        if (m_fold_viewport_active) {
+                m_fold_pty_size_override = false;
+                m_fold_viewport_active = false;
+                m_fold_pty_reported_rows = 0;  /* force next apply to send actual size */
+                apply_fold_pty_size();
+        }
+
+        if (fold.collapsed) {
+                invalidate_all();
+                queue_adjustment_changed();
+        }
+
+        emit_tilix_fold_end(raw_params + ";row=" + std::to_string(end_row));
+}
+
+/* Called by D code (via vte_terminal_tilix_set_fold_state) to collapse/expand a fold.
+ * header_row disambiguates when multiple folds share the same ID. */
+void
+Terminal::set_fold_state(std::string const& id, vte::grid::row_t header_row, bool collapsed)
+{
+        /* Search m_folds for matching id + header_row. */
+        for (auto& [fid, fold] : m_folds) {
+                if (fid == id && fold.header_row == header_row) {
+                        if (fold.collapsed == collapsed) return;
+                        fold.collapsed = collapsed;
+                        invalidate_all();
+                        queue_adjustment_changed();
+                        return;
+                }
+        }
+        /* Check history folds too. */
+        for (auto& fold : m_fold_history) {
+                if (fold.id == id && fold.header_row == header_row) {
+                        if (fold.collapsed == collapsed) return;
+                        fold.collapsed = collapsed;
+                        invalidate_all();
+                        queue_adjustment_changed();
+                        return;
+                }
+        }
+}
+
 /*
  * Terminal::pixel_to_row:
  * @y: Y coordinate is relative to viewport, top padding excluded
  *
  * Returns: absolute row
  */
-inline vte::grid::row_t
+vte::grid::row_t
 Terminal::pixel_to_row(vte::view::coord_t y) const
 {
-        return (scroll_delta_pixel() + y) / m_cell_height;
+        if (m_folds.empty() && m_fold_history.empty())
+                return (scroll_delta_pixel() + y) / m_cell_height;
+
+        auto const scroll_floor = (vte::grid::row_t)m_screen->scroll_delta;
+        /* Visual rows from scroll_floor (positive = below, negative = above). */
+        long target_vis = (long)((y + (m_screen->scroll_delta - scroll_floor) * m_cell_height) / m_cell_height);
+
+        if (target_vis >= 0) {
+                /* Walk forward from scroll_floor counting visible rows. */
+                auto r = scroll_floor;
+                long vis = 0;
+                auto limit = scroll_floor + (long)(m_row_count * 3) + 100;
+                while (vis < target_vis && r < limit) {
+                        if (!is_row_hidden(r)) ++vis;
+                        ++r;
+                }
+                return r;
+        } else {
+                /* Walk backward from scroll_floor counting visible rows. */
+                auto r = scroll_floor;
+                long vis = 0;
+                auto ring_start = (vte::grid::row_t)m_screen->row_data->delta();
+                while (vis > target_vis && r > ring_start) {
+                        --r;
+                        if (!is_row_hidden(r)) --vis;
+                }
+                return r;
+        }
 }
 
 /*
- * Terminal::pixel_to_row:
+ * Terminal::row_to_pixel:
  * @row: absolute row
  *
- * Returns: Y coordinate relative to viewport with top padding excluded. If the row is
- *   outside the viewport, may return any value < 0 or >= height
+ * Returns: Y coordinate relative to viewport with top padding excluded.
  */
 inline vte::view::coord_t
 Terminal::row_to_pixel(vte::grid::row_t row) const
 {
-        // FIXMEchpe this is bad!
-        return row * m_cell_height - (long)round(m_screen->scroll_delta * m_cell_height);
+        if (m_folds.empty())
+                return row * m_cell_height - (long)round(m_screen->scroll_delta * m_cell_height);
+
+        auto const scroll_floor = (vte::grid::row_t)m_screen->scroll_delta;
+        long hidden;
+        if (row >= scroll_floor)
+                hidden = hidden_rows_in_range(scroll_floor, row);
+        else
+                hidden = -hidden_rows_in_range(row, scroll_floor);
+        return (row - hidden) * m_cell_height - (long)round(m_screen->scroll_delta * m_cell_height);
 }
 
 inline vte::grid::row_t
@@ -2219,6 +2509,19 @@ Terminal::apply_mouse_cursor()
                         m_real_widget->set_cursor(regex_match_current()->cursor());
                 } else if (m_mouse_tracking_mode != MouseTrackingMode::eNONE) {
                         m_real_widget->set_cursor(vte::platform::Widget::CursorType::eMousing);
+                } else if ((!m_folds.empty() || !m_fold_history.empty()) &&
+                           m_mouse_last_position.x >= 0 &&
+                           m_mouse_last_position.x < 2 * m_cell_width) {
+                        /* Over fold-toggle area (first 2 columns): show hand cursor if on a header row. */
+                        auto abs_row = pixel_to_row(m_mouse_last_position.y);
+                        bool on_header = false;
+                        for (auto const& [id, fold] : m_folds)
+                                if (fold.end_row >= 0 && fold.header_row == abs_row) { on_header = true; break; }
+                        if (!on_header) for (auto const& fold : m_fold_history)
+                                if (fold.end_row >= 0 && fold.header_row == abs_row) { on_header = true; break; }
+                        m_real_widget->set_cursor(on_header
+                                ? vte::platform::Widget::CursorType::eHyperlink
+                                : vte::platform::Widget::CursorType::eDefault);
 		} else {
                         m_real_widget->set_cursor(vte::platform::Widget::CursorType::eDefault);
 		}
@@ -2829,6 +3132,10 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
                 while (amount--) {
                         ring_append(fill);
                 }
+                /* As output scrolls the terminal, the fold header approaches the top, so
+                 * the app gains more visible rows.  Send SIGWINCH if the count changed. */
+                if (m_fold_viewport_active)
+                        apply_fold_pty_size();
                 /* Force scroll. */
                 adjust_adjustments();
         } else if (scrolling_region.top() == 0 && left == 0 && right == m_column_count - 1) {
@@ -7423,6 +7730,10 @@ Terminal::widget_mouse_motion(vte::platform::MouseEvent const& event)
                 set_pointer_autohidden(false);
                 hyperlink_hilite_update();
                 match_hilite_update();
+                /* match_hilite_update may return early without calling
+                 * apply_mouse_cursor (e.g. when match_span unchanged).
+                 * Call it unconditionally so fold-header cursor always updates. */
+                apply_mouse_cursor();
         }
 
 	return handled;
@@ -7887,6 +8198,9 @@ Terminal::apply_font_metrics(int cell_width_unscaled,
                                         m_column_count,
                                         m_cell_height_unscaled,
                                         m_cell_width_unscaled);
+                        /* Re-apply fold-adjusted winsize if a fold viewport is active. */
+                        if (m_fold_viewport_active)
+                                apply_fold_pty_size();
                 }
 
                 if (widget())
@@ -8150,6 +8464,17 @@ Terminal::refresh_size()
                 columns = VTE_COLUMNS;
 	}
 
+        /* While the fold PTY override is active the PTY reports a fold-adjusted
+         * row count smaller than m_row_count.  Don't let it clobber the grid
+         * height; only propagate column changes. */
+        if (m_fold_pty_size_override) {
+                if (m_column_count != columns) {
+                        m_column_count = columns;
+                        m_tabstops.resize(columns);
+                }
+                return;
+        }
+
         if (m_row_count == rows &&
             m_column_count == columns)
                 return;
@@ -8325,7 +8650,12 @@ Terminal::set_size(long columns,
                                      m_cell_width_unscaled)) {
                         // nothing we can do here
                 }
+                /* Temporarily suspend the fold PTY override so refresh_size()
+                 * can pick up the new physical dimensions. */
+                bool saved_override = m_fold_pty_size_override;
+                m_fold_pty_size_override = false;
 		refresh_size();
+                m_fold_pty_size_override = saved_override;
 	} else {
 		m_row_count = rows;
 		m_column_count = columns;
@@ -8369,6 +8699,10 @@ Terminal::set_size(long columns,
         match_contents_clear();
         /* Our visible text changed. */
         emit_text_modified();
+
+        /* Re-apply fold-adjusted winsize after any physical resize. */
+        if (m_fold_viewport_active)
+                apply_fold_pty_size();
 }
 
 void
@@ -9011,6 +9345,12 @@ Terminal::draw_cells(vte::view::DrawingContext::TextRequest* items,
                         return;
         }
 
+        if (attr & VTE_ATTR_BLINK_RAPID) {
+                m_text_to_rapid_blink = true;
+                if (!m_text_rapid_blink_state)
+                        return;
+        }
+
         /* Draw whatever SFX are required. Do this before drawing the letters,
          * so that if the descent of a letter crosses an underline of a different color,
          * it's the letter's color that wins. Other kinds of decorations always have the
@@ -9483,28 +9823,28 @@ Terminal::draw_rows(VteScreen *screen_,
         int const rect_width = get_allocated_width() + m_style_border.left + m_style_border.right;
 #endif
 
+        auto const hidden_in_range = hidden_rows_in_range(start_row, end_row);
+        auto const visible_rows = (end_row - start_row) - hidden_in_range;
         auto bg_rect = vte::view::Rectangle{0,
                                             start_y,
                                             int(column_count * column_width),
-                                            int(row_height * (end_row - start_row))};
-        m_draw.begin_background(bg_rect, column_count, end_row - start_row);
+                                            int(row_height * visible_rows)};
+        m_draw.begin_background(bg_rect, column_count, visible_rows);
 
         /* The rect contains the area of the row, and is moved row-wise in the loop. */
 #if VTE_GTK == 3
         auto crect = vte::view::Rectangle{-m_border.left, start_y, rect_width, row_height};
 #endif
-        for (row = start_row;
-             row < end_row;
-             row++
-#if VTE_GTK == 3
-                     , crect.advance_y(row_height)
-#endif
-             ) {
+        long visual_row_bg = 0;
+        for (row = start_row; row < end_row; row++) {
+                if (is_row_hidden(row)) continue;
 #if VTE_GTK == 3
                 /* Check whether we need to draw this row at all */
-                if (cairo_region_contains_rectangle(region, crect.cairo()) == CAIRO_REGION_OVERLAP_OUT)
+                if (cairo_region_contains_rectangle(region, crect.cairo()) == CAIRO_REGION_OVERLAP_OUT) {
+                        crect.advance_y(row_height);
+                        ++visual_row_bg;
                         continue;
-
+                }
                 auto const y = crect.cairo()->y;
 #endif
 
@@ -9564,7 +9904,7 @@ Terminal::draw_rows(VteScreen *screen_,
                         if (back != VTE_DEFAULT_BG) {
                                 vte::color::rgb bg;
                                 rgb_from_index<8, 8, 8>(back, bg);
-                                m_draw.fill_cell_background(i, row - start_row, (j - i), &bg);
+                                m_draw.fill_cell_background(i, visual_row_bg, (j - i), &bg);
                         }
 
 #if VTE_GTK == 3
@@ -9611,6 +9951,11 @@ Terminal::draw_rows(VteScreen *screen_,
                          * match the first one in this set. */
                         i = j;
                 } while (i < column_count);
+
+#if VTE_GTK == 3
+                crect.advance_y(row_height);
+#endif
+                ++visual_row_bg;
         }
 
         m_draw.flush_background(bg_rect);
@@ -9627,16 +9972,24 @@ Terminal::draw_rows(VteScreen *screen_,
         int y;
         for (row = start_row, y = start_y;
              row < end_row;
-             row++, y += row_height, rect.advance_y(row_height)) {
+             row++) {
+                if (is_row_hidden(row)) continue;
+
 #if VTE_GTK == 3
                 /* Check whether we need to draw this row at all */
-                if (cairo_region_contains_rectangle(region, rect.cairo()) == CAIRO_REGION_OVERLAP_OUT)
+                if (cairo_region_contains_rectangle(region, rect.cairo()) == CAIRO_REGION_OVERLAP_OUT) {
+                        y += row_height;
+                        rect.advance_y(row_height);
                         continue;
+                }
 #endif
 
                 row_data = find_row_data(row);
-                if (row_data == NULL)
-                        continue; /* Skip row. */
+                if (row_data == NULL) {
+                        y += row_height;
+                        rect.advance_y(row_height);
+                        continue;
+                }
 
                 /* Ensure that drawing is restricted to the cell (plus the overdraw area) */
                 _vte_draw_autoclip_t clipper{m_draw, &rect};
@@ -9685,6 +10038,7 @@ Terminal::draw_rows(VteScreen *screen_,
                                                        VTE_ATTR_STRIKETHROUGH_MASK |
                                                        VTE_ATTR_OVERLINE_MASK |
                                                        VTE_ATTR_BLINK_MASK |
+                                                       VTE_ATTR_BLINK_RAPID_MASK |
                                                        VTE_ATTR_INVISIBLE_MASK)) ||  // FIXME or just simply "attr != nattr"?
                                     fore != nfore ||
                                     back != nback ||
@@ -9751,6 +10105,78 @@ Terminal::draw_rows(VteScreen *screen_,
                                    hyperlink, hilite,
                                    column_width, row_height);
                 }
+
+                /* Draw fold header indicator if this row is a fold header (any state). */
+                {
+                        FoldSection const* found = nullptr;
+                        for (auto const& [id, f] : m_folds) {
+                                if (f.end_row >= 0 && f.header_row == row) {
+                                        found = &f;
+                                        break;
+                                }
+                        }
+                        if (!found) {
+                                for (auto const& f : m_fold_history) {
+                                        if (f.end_row >= 0 && f.header_row == row) {
+                                                found = &f;
+                                                break;
+                                        }
+                                }
+                        }
+                        if (found) {
+                                auto const& f = *found;
+                                auto const fg = get_color(ColorPaletteIndex::default_fg());
+                                auto const bg = get_color(ColorPaletteIndex::default_bg());
+
+                                /* Highlight: stronger when collapsed, subtler when expanded. */
+                                vte::color::rgb hbg;
+                                if (f.collapsed) {
+                                        hbg.red   = (uint16_t)(((uint32_t)bg->red   * 3u + 0x5555u) / 4u);
+                                        hbg.green = (uint16_t)(((uint32_t)bg->green * 3u + 0x6666u) / 4u);
+                                        hbg.blue  = (uint16_t)(((uint32_t)bg->blue  * 3u + 0x8888u) / 4u);
+                                } else {
+                                        hbg.red   = (uint16_t)(((uint32_t)bg->red   * 7u + 0x4444u) / 8u);
+                                        hbg.green = (uint16_t)(((uint32_t)bg->green * 7u + 0x5555u) / 8u);
+                                        hbg.blue  = (uint16_t)(((uint32_t)bg->blue  * 7u + 0x6666u) / 8u);
+                                }
+                                m_draw.fill_rectangle(0, y,
+                                                      (int)(column_count * column_width), row_height,
+                                                      &hbg);
+
+                                /* Draw ▶ (collapsed) or ▼ (expanded) at column 0. */
+                                vte::view::DrawingContext::TextRequest treq;
+                                treq.c        = f.collapsed ? 0x25B6 : 0x25BC;  /* ▶ / ▼ */
+                                treq.x        = 0;
+                                treq.y        = y;
+                                treq.columns  = 1;
+                                treq.mirror   = 0;
+                                treq.box_mirror = 0;
+                                m_draw.draw_text(&treq, 1, VTE_ATTR_BOLD_MASK, fg);
+
+                                /* Draw title + summary at right side (if space). */
+                                if (!f.title.empty() || !f.summary.empty()) {
+                                        auto info = f.title;
+                                        if (!info.empty() && !f.summary.empty()) info += " ";
+                                        if (!f.summary.empty()) info += "[" + f.summary + "]";
+
+                                        auto max_info = std::min((size_t)(column_count / 2), info.length());
+                                        vte::grid::column_t start_col = column_count - (vte::grid::column_t)max_info;
+                                        for (size_t si = 0; si < max_info; si++) {
+                                                vte::view::DrawingContext::TextRequest ireq;
+                                                ireq.c = (unsigned char)info[si];
+                                                ireq.columns = 1;
+                                                ireq.x = (int)((start_col + si) * column_width);
+                                                ireq.y = y;
+                                                ireq.mirror = 0;
+                                                ireq.box_mirror = 0;
+                                                m_draw.draw_text(&ireq, 1, 0, fg);
+                                        }
+                                }
+                        }
+                }
+
+                y += row_height;
+                rect.advance_y(row_height);
         }
 }
 
@@ -10174,14 +10600,20 @@ Terminal::draw(cairo_region_t const* region) noexcept
 
         /* Whether blinking text should be visible now */
         m_text_blink_state = true;
+        m_text_rapid_blink_state = true;
         text_blink_enabled_now = (unsigned)m_text_blink_mode & (unsigned)(m_has_focus ? TextBlinkMode::eFOCUSED : TextBlinkMode::eUNFOCUSED);
         if (text_blink_enabled_now) {
                 now_ms = g_get_monotonic_time() / 1000;
                 if (now_ms % (m_text_blink_cycle_ms * 2) >= m_text_blink_cycle_ms)
                         m_text_blink_state = false;
+                /* Rapid blink (SGR 6) runs at 2x the normal rate */
+                auto const rapid_cycle_ms = m_text_blink_cycle_ms / 2;
+                if (now_ms % (rapid_cycle_ms * 2) >= rapid_cycle_ms)
+                        m_text_rapid_blink_state = false;
         }
-        /* Painting will flip this if it encounters any cell with blink attribute */
+        /* Painting will flip these if it encounters cells with blink attributes */
         m_text_to_blink = false;
+        m_text_to_rapid_blink = false;
 
         /* and now paint them */
         auto const first_row = first_displayed_row();
@@ -10224,9 +10656,14 @@ Terminal::draw(cairo_region_t const* region) noexcept
          * for an explicit step to stop the timer when blinking cells are no longer present, this happens
          * implicitly by the timer not getting reinstalled anymore (often after a final unnecessary but
          * harmless repaint). */
-        if (G_UNLIKELY (m_text_to_blink && text_blink_enabled_now && !m_text_blink_timer))
-                m_text_blink_timer.schedule(m_text_blink_cycle_ms - now_ms % m_text_blink_cycle_ms,
-                                            vte::glib::Timer::Priority::eLOW);
+        if (G_UNLIKELY ((m_text_to_blink || m_text_to_rapid_blink) && text_blink_enabled_now && !m_text_blink_timer)) {
+                /* Schedule at the next state-change boundary; use the shorter rapid-blink cycle when present. */
+                auto const rapid_cycle_ms = m_text_blink_cycle_ms / 2;
+                auto const next_ms = m_text_to_rapid_blink
+                        ? rapid_cycle_ms - now_ms % rapid_cycle_ms
+                        : m_text_blink_cycle_ms - now_ms % m_text_blink_cycle_ms;
+                m_text_blink_timer.schedule(next_ms, vte::glib::Timer::Priority::eLOW);
+        }
 
         m_invalidated_all = FALSE;
 }

@@ -106,6 +106,12 @@ enum ShellIntegrationMode {
 #define VTE_ATTR_SHELLINTEGRATION_VALUE_MASK   (VTE_ATTR_VALUE_MASK(VTE_ATTR_SHELLINTEGRATION_BITS))
 #define VTE_ATTR_SHELLINTEGRATION(v)           ((v) << VTE_ATTR_SHELLINTEGRATION_SHIFT)
 
+/* SGR 6 rapid blink — faster than SGR 5. Placed after SHELLINTEGRATION; diverges from upstream VTE. */
+#define VTE_ATTR_BLINK_RAPID_SHIFT     (VTE_ATTR_SHELLINTEGRATION_SHIFT + VTE_ATTR_SHELLINTEGRATION_BITS)
+#define VTE_ATTR_BLINK_RAPID_BITS      (1)
+#define VTE_ATTR_BLINK_RAPID_MASK      (VTE_ATTR_MASK(VTE_ATTR_BLINK_RAPID_SHIFT, VTE_ATTR_BLINK_RAPID_BITS))
+#define VTE_ATTR_BLINK_RAPID           (1U << VTE_ATTR_BLINK_RAPID_SHIFT)
+
 /* Used internally only */
 #define VTE_ATTR_BOXED_SHIFT           (31)
 #define VTE_ATTR_BOXED_BITS            (1)
@@ -120,6 +126,7 @@ enum ShellIntegrationMode {
                                         VTE_ATTR_OVERLINE_MASK | \
                                         VTE_ATTR_REVERSE_MASK | \
                                         VTE_ATTR_BLINK_MASK | \
+                                        VTE_ATTR_BLINK_RAPID_MASK | \
                                         VTE_ATTR_INVISIBLE_MASK)
 
 /* All SGR settable attributes */

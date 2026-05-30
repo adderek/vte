@@ -203,8 +203,12 @@ collect_sgr(Sequence const& seq,
                         break;
                 }
                 case VTE_SGR_SET_BLINK:
-                case VTE_SGR_SET_BLINK_RAPID:
                         pen.set_blink(true);
+                        pen.set_blink_rapid(false);
+                        break;
+                case VTE_SGR_SET_BLINK_RAPID:
+                        pen.set_blink_rapid(true);
+                        pen.set_blink(false);
                         break;
                 case VTE_SGR_SET_REVERSE:
                         pen.set_reverse(true);
@@ -229,6 +233,7 @@ collect_sgr(Sequence const& seq,
                         break;
                 case VTE_SGR_RESET_BLINK:
                         pen.set_blink(false);
+                        pen.set_blink_rapid(false);
                         break;
                 case VTE_SGR_RESET_REVERSE:
                         pen.set_reverse(false);

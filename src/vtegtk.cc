@@ -2097,6 +2097,68 @@ vte_terminal_class_init(VteTerminalClass *klass)
                                    g_cclosure_marshal_VOID__VOIDv);
 
         /**
+         * VteTerminal::tilix-bell:
+         * @terminal: the object which received the signal
+         * @params: semicolon-separated string: "level[;fade=ms][;msg=text]"
+         *   where level is one of: info, warning, error, success
+         *
+         * Emitted when OSC 777 ; tilix-bell ; ... BEL is received.
+         * Tilix-specific extension; does not require enable-legacy-osc777.
+         */
+        signals[SIGNAL_TILIX_BELL] =
+                g_signal_new(I_("tilix-bell"),
+                             G_OBJECT_CLASS_TYPE(klass),
+                             G_SIGNAL_RUN_LAST,
+                             0,
+                             nullptr, nullptr,
+                             g_cclosure_marshal_VOID__STRING,
+                             G_TYPE_NONE, 1,
+                             G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE);
+        g_signal_set_va_marshaller(signals[SIGNAL_TILIX_BELL],
+                                   G_OBJECT_CLASS_TYPE(klass),
+                                   g_cclosure_marshal_VOID__STRINGv);
+
+        /**
+         * VteTerminal::tilix-fold-start:
+         * @terminal: the object which received the signal
+         * @params: key=value pairs: id, title, state, row
+         *
+         * Emitted when OSC 777;tilix-fold-start;... is received.
+         */
+        signals[SIGNAL_TILIX_FOLD_START] =
+                g_signal_new(I_("tilix-fold-start"),
+                             G_OBJECT_CLASS_TYPE(klass),
+                             G_SIGNAL_RUN_LAST,
+                             0,
+                             nullptr, nullptr,
+                             g_cclosure_marshal_VOID__STRING,
+                             G_TYPE_NONE, 1,
+                             G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE);
+        g_signal_set_va_marshaller(signals[SIGNAL_TILIX_FOLD_START],
+                                   G_OBJECT_CLASS_TYPE(klass),
+                                   g_cclosure_marshal_VOID__STRINGv);
+
+        /**
+         * VteTerminal::tilix-fold-end:
+         * @terminal: the object which received the signal
+         * @params: key=value pairs: id, summary, row
+         *
+         * Emitted when OSC 777;tilix-fold-end;... is received.
+         */
+        signals[SIGNAL_TILIX_FOLD_END] =
+                g_signal_new(I_("tilix-fold-end"),
+                             G_OBJECT_CLASS_TYPE(klass),
+                             G_SIGNAL_RUN_LAST,
+                             0,
+                             nullptr, nullptr,
+                             g_cclosure_marshal_VOID__STRING,
+                             G_TYPE_NONE, 1,
+                             G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE);
+        g_signal_set_va_marshaller(signals[SIGNAL_TILIX_FOLD_END],
+                                   G_OBJECT_CLASS_TYPE(klass),
+                                   g_cclosure_marshal_VOID__STRINGv);
+
+        /**
          * VteTerminal::setup-context-menu:
          * @terminal: the object which received the signal
          * @context: (nullable) (type Vte.EventContext): the context
@@ -8969,4 +9031,54 @@ VteProperties*
 _vte_terminal_get_termprops(VteTerminal* terminal) noexcept
 {
         return const_cast<VteProperties*>(vte_terminal_get_termprops(terminal));
+}
+
+/**
+ * vte_terminal_tilix_set_fold_state:
+ * @terminal: a #VteTerminal
+ * @fold_id: the fold section identifier
+ * @header_row: the absolute header row of the fold (to disambiguate re-used IDs)
+ * @collapsed: %TRUE to collapse (hide content), %FALSE to expand
+ *
+ * Collapse or expand a foldable section created via OSC 777;tilix-fold-start.
+ */
+extern "C" __attribute__((__visibility__("default")))
+void
+vte_terminal_tilix_set_fold_state(VteTerminal* terminal,
+                                  char const* fold_id,
+                                  long header_row,
+                                  gboolean collapsed) noexcept
+try
+{
+        g_return_if_fail(VTE_IS_TERMINAL(terminal));
+        g_return_if_fail(fold_id != nullptr);
+        IMPL(terminal)->set_fold_state(std::string{fold_id}, header_row, collapsed != FALSE);
+}
+catch (...)
+{
+        vte::log_exception();
+}
+
+/**
+ * vte_terminal_tilix_row_at_y:
+ * @terminal: a #VteTerminal
+ * @y: pixel Y coordinate relative to the widget's view area (top padding excluded)
+ *
+ * Returns the absolute terminal row at pixel position @y, accounting for
+ * folded (hidden) rows. Returns -1 on error.
+ */
+extern "C" __attribute__((__visibility__("default")))
+long
+vte_terminal_tilix_row_at_y(VteTerminal* terminal,
+                             int y) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), -1);
+        /* event y is widget-relative; pixel_to_row expects viewport-relative (after border). */
+        return IMPL(terminal)->pixel_to_row(y - IMPL(terminal)->m_border.top);
+}
+catch (...)
+{
+        vte::log_exception();
+        return -1;
 }

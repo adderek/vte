@@ -463,6 +463,60 @@ public:
         std::unique_ptr<vte::sixel::Context> m_sixel_context{};
 #endif
 
+        /* Foldable sections (tilix extension). */
+        struct FoldSection {
+                std::string id;
+                std::string title;
+                std::string summary;
+                vte::grid::row_t header_row{-1}; /* absolute row of the fold header line */
+                vte::grid::row_t end_row{-1};    /* exclusive: first row after hidden content */
+                long start_insert_delta{0};       /* insert_delta at fold-start time, for robust end_row calc */
+                bool collapsed{false};
+        };
+        std::unordered_map<std::string, FoldSection> m_folds;
+        /* When fold-start arrives for an ID that's already folded, we defer the
+         * overwrite until fold-end so the old fold's hidden rows stay hidden.
+         * Keyed by fold ID, value = the new start params. */
+        std::unordered_map<std::string, FoldSection> m_pending_folds;
+        /* Completed folds that were replaced by a newer fold with the same ID.
+         * Kept so their header rows still render and hidden rows stay hidden. */
+        std::vector<FoldSection> m_fold_history;
+
+        bool is_row_hidden(vte::grid::row_t row) const noexcept;
+        long hidden_rows_in_range(vte::grid::row_t from, vte::grid::row_t to) const noexcept;
+        long hidden_rows_before(vte::grid::row_t row) const noexcept;
+        vte::grid::row_t vis_to_phys(long visual_offset) const noexcept;
+
+        void on_fold_start(std::string const& params);
+        void on_fold_end(std::string const& params);
+        void emit_tilix_fold_start(std::string const& params);
+        void emit_tilix_fold_end(std::string const& params);
+        void set_fold_state(std::string const& id, vte::grid::row_t header_row, bool collapsed);
+
+        /* Fold viewport: sandboxes an app inside a fold section.
+         * Active between fold-start and fold-end. The scrolling region is
+         * locked to [fold_top, screen_bottom] and DECOM is forced on so that
+         * the app's coordinate origin (0,0) maps to the fold's first content row.
+         * The PTY winsize reports only the fold's visible height. */
+        bool m_fold_viewport_active{false};
+        /* Absolute grid row of the first fold content line (header_row + 1). */
+        vte::grid::row_t m_fold_viewport_top_abs{0};
+        /* Guards refresh_size(): while true, PTY reports fold-adjusted winsize;
+         * don't let it clobber m_row_count. */
+        bool m_fold_pty_size_override{false};
+        /* Last row count reported to PTY; avoids redundant SIGWINCH. */
+        long m_fold_pty_reported_rows{0};
+
+        /* Screen-relative row of fold content start (clipped to [0, m_row_count-1]). */
+        inline long fold_viewport_top_rel() const noexcept
+        {
+                long rel = m_fold_viewport_top_abs - m_screen->insert_delta;
+                return (rel < 0) ? 0 : rel;
+        }
+
+        /* Push fold-adjusted (or full) winsize to PTY without touching m_row_count. */
+        void apply_fold_pty_size() noexcept;
+
 	/* Screen data.  We support the normal screen, and an alternate
 	 * screen, which seems to be a DEC-specific feature. */
         VteScreen m_normal_screen;
@@ -560,8 +614,10 @@ public:
         vte::glib::Timer m_text_blink_timer{std::bind(&Terminal::text_blink_timer_callback,
                                                       this),
                                             "text-blink-timer"};
-        bool m_text_blink_state{false};  /* whether blinking text should be visible at this very moment */
-        bool m_text_to_blink{false};     /* drawing signals here if it encounters any cell with blink attribute */
+        bool m_text_blink_state{false};        /* whether blinking text should be visible at this very moment */
+        bool m_text_to_blink{false};           /* drawing signals here if it encounters any cell with blink attribute */
+        bool m_text_rapid_blink_state{false};  /* whether rapid-blinking text should be visible (SGR 6) */
+        bool m_text_to_rapid_blink{false};     /* drawing signals here if it encounters any cell with blink_rapid attribute */
         TextBlinkMode m_text_blink_mode{TextBlinkMode::eALWAYS};
         int m_text_blink_cycle_ms;  /* gtk-cursor-blink-time / 2 */
 
@@ -904,7 +960,7 @@ public:
                                                    vte::grid::row_t row) const;
 
         inline vte::view::coord_t scroll_delta_pixel() const;
-        inline vte::grid::row_t pixel_to_row(vte::view::coord_t y) const;
+        vte::grid::row_t pixel_to_row(vte::view::coord_t y) const;
         inline vte::view::coord_t row_to_pixel(vte::grid::row_t row) const;
         inline vte::grid::row_t first_displayed_row() const;
         inline vte::grid::row_t last_displayed_row() const;
@@ -1459,6 +1515,7 @@ public:
         void emit_increase_font_size();
         void emit_decrease_font_size();
         void emit_bell();
+        void emit_tilix_bell(std::string const& params);
 
         bool m_xterm_wm_iconified{false};
 

@@ -110,6 +110,7 @@ typedef struct _VTE_GNUC_PACKED VteCellAttrReverseMask {
         CELL_ATTR_BOOL(overline, OVERLINE)
         CELL_ATTR_BOOL(reverse, REVERSE)
         CELL_ATTR_BOOL(blink, BLINK)
+        CELL_ATTR_BOOL(blink_rapid, BLINK_RAPID)
         CELL_ATTR_BOOL(dim, DIM)
         CELL_ATTR_BOOL(invisible, INVISIBLE)
 
@@ -222,6 +223,7 @@ struct _VTE_GNUC_PACKED VteCellAttr {
         CELL_ATTR_BOOL(overline, OVERLINE)
         CELL_ATTR_BOOL(reverse, REVERSE)
         CELL_ATTR_BOOL(blink, BLINK)
+        CELL_ATTR_BOOL(blink_rapid, BLINK_RAPID)
         CELL_ATTR_BOOL(dim, DIM)
         CELL_ATTR_BOOL(invisible, INVISIBLE)
         CELL_ATTR_UINT(shellintegration, SHELLINTEGRATION)

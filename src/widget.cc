@@ -1683,7 +1683,8 @@ Widget::notify_scroll_bounds_changed(bool value_changed)
         auto const lower = terminal()->scroll_limit_lower();
         auto const upper = terminal()->scroll_limit_upper();
         auto dlower = 0.;
-        auto dupper = double(upper - lower);
+        /* Subtract hidden (folded) rows so scrollbar reflects visible content. */
+        auto dupper = double(upper - lower) - double(terminal()->hidden_rows_in_range(lower, upper));
         auto dline = 1.;
         auto row_count = terminal()->row_count();
         if (scroll_unit_is_pixels()) [[unlikely]] {
@@ -1755,7 +1756,9 @@ Widget::notify_scroll_value_changed()
         _vte_debug_print(vte::debug::category::ADJ, "Updating scroll adjustment value");
 
         auto const lower = terminal()->scroll_limit_lower();
-        auto value = terminal()->scroll_position() - lower;
+        auto const phys_pos = terminal()->scroll_position();
+        /* Convert physical scroll position to visual (subtract hidden rows before it). */
+        auto value = phys_pos - lower - double(terminal()->hidden_rows_before((vte::grid::row_t)phys_pos));
         if (scroll_unit_is_pixels()) [[unlikely]] {
                 auto const factor = m_terminal->get_cell_height();
                 value *= factor;
@@ -2534,11 +2537,10 @@ Widget::vadjustment_value_changed()
                 adj /= factor;
         }
 
-        /* Add offset */
-        auto const lower = terminal()->scroll_limit_lower();
-        adj += lower;
+        /* adj is in visual rows from 0; convert to physical absolute row. */
+        auto phys = double(terminal()->vis_to_phys((long)adj));
 
-        m_terminal->set_scroll_value(adj);
+        m_terminal->set_scroll_value(phys);
 }
 
 bool
