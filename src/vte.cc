@@ -10143,10 +10143,45 @@ Terminal::draw_rows(VteScreen *screen_,
                                                       (int)(column_count * column_width), row_height,
                                                       &hbg);
 
-                                /* Draw ▶ (collapsed) or ▼ (expanded) at column 0. */
+                                /* Compute nesting level: count folds whose range contains f.header_row. */
+                                int fold_level = 0;
+                                for (auto const& [oid, other] : m_folds) {
+                                        if (other.header_row == f.header_row) continue;
+                                        if (other.end_row >= 0 &&
+                                            other.header_row < f.header_row &&
+                                            other.end_row >= f.header_row)
+                                                ++fold_level;
+                                }
+                                for (auto const& other : m_fold_history) {
+                                        if (other.header_row == f.header_row) continue;
+                                        if (other.end_row >= 0 &&
+                                            other.header_row < f.header_row &&
+                                            other.end_row >= f.header_row)
+                                                ++fold_level;
+                                }
+
+                                /* For subsections (level > 0): draw level digit at col 0, symbol at col 1.
+                                 * For top-level (level == 0): draw symbol at col 0 as before. */
+                                int symbol_col = 0;
+                                if (fold_level > 0) {
+                                        vte::view::DrawingContext::TextRequest lreq;
+                                        lreq.c          = U'0' + (unsigned)(fold_level < 9 ? fold_level : 9);
+                                        lreq.x          = 0;
+                                        lreq.y          = y;
+                                        lreq.columns    = 1;
+                                        lreq.mirror     = 0;
+                                        lreq.box_mirror = 0;
+                                        m_draw.draw_text(&lreq, 1, 0, fg);
+                                        symbol_col = 1;
+                                }
+
+                                /* Draw ○ (empty/no content), ▶ (collapsed), or ▼ (expanded). */
+                                bool const fold_is_empty = (f.end_row <= f.header_row);
                                 vte::view::DrawingContext::TextRequest treq;
-                                treq.c        = f.collapsed ? 0x25B6 : 0x25BC;  /* ▶ / ▼ */
-                                treq.x        = 0;
+                                treq.c        = fold_is_empty ? 0x25CB   /* ○ */
+                                              : f.collapsed   ? 0x25B6   /* ▶ */
+                                              :                 0x25BC;  /* ▼ */
+                                treq.x        = (int)(symbol_col * column_width);
                                 treq.y        = y;
                                 treq.columns  = 1;
                                 treq.mirror   = 0;
@@ -10159,17 +10194,29 @@ Terminal::draw_rows(VteScreen *screen_,
                                         if (!info.empty() && !f.summary.empty()) info += " ";
                                         if (!f.summary.empty()) info += "[" + f.summary + "]";
 
-                                        auto max_info = std::min((size_t)(column_count / 2), info.length());
-                                        vte::grid::column_t start_col = column_count - (vte::grid::column_t)max_info;
-                                        for (size_t si = 0; si < max_info; si++) {
+                                        /* First pass: measure display columns of info (UTF-8 aware). */
+                                        vte::grid::column_t info_cols = 0;
+                                        for (char const* p = info.c_str(); *p; p = g_utf8_next_char(p)) {
+                                                gunichar uc = g_utf8_get_char(p);
+                                                info_cols += _vte_unichar_width(uc, m_utf8_ambiguous_width);
+                                        }
+                                        vte::grid::column_t max_cols = column_count / 2;
+                                        if (info_cols > max_cols) info_cols = max_cols;
+                                        vte::grid::column_t start_col = column_count - info_cols;
+                                        vte::grid::column_t cur_col = 0;
+                                        for (char const* p = info.c_str(); *p && cur_col < max_cols; p = g_utf8_next_char(p)) {
+                                                gunichar uc = g_utf8_get_char(p);
+                                                int w = _vte_unichar_width(uc, m_utf8_ambiguous_width);
+                                                if (cur_col + w > max_cols) break;
                                                 vte::view::DrawingContext::TextRequest ireq;
-                                                ireq.c = (unsigned char)info[si];
-                                                ireq.columns = 1;
-                                                ireq.x = (int)((start_col + si) * column_width);
+                                                ireq.c = uc;
+                                                ireq.columns = w;
+                                                ireq.x = (int)((start_col + cur_col) * column_width);
                                                 ireq.y = y;
                                                 ireq.mirror = 0;
                                                 ireq.box_mirror = 0;
                                                 m_draw.draw_text(&ireq, 1, 0, fg);
+                                                cur_col += w;
                                         }
                                 }
                         }

@@ -9082,3 +9082,69 @@ catch (...)
         vte::log_exception();
         return -1;
 }
+
+/**
+ * vte_terminal_tilix_get_fold_debug_info:
+ * @terminal: a #VteTerminal
+ *
+ * Returns a newly-allocated string with a human-readable dump of fold
+ * viewport state useful for bug reports.  Free with g_free().
+ */
+extern "C" __attribute__((__visibility__("default")))
+char*
+vte_terminal_tilix_get_fold_debug_info(VteTerminal* terminal) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), nullptr);
+        auto* impl = IMPL(terminal);
+
+        int pty_rows = 0, pty_cols = 0;
+        if (impl->pty())
+                impl->pty()->get_size(&pty_rows, &pty_cols);
+
+        return g_strdup_printf(
+                "fold_viewport_active=%d\n"
+                "fold_viewport_top_abs=%ld\n"
+                "fold_viewport_top_rel=%ld\n"
+                "fold_pty_size_override=%d\n"
+                "fold_pty_reported_rows=%ld\n"
+                "physical_rows=%ld\n"
+                "physical_cols=%ld\n"
+                "pty_rows=%d\n"
+                "pty_cols=%d\n"
+                "insert_delta=%ld\n"
+                "cursor_row=%ld\n"
+                "cursor_row_abs=%ld\n"
+                "cursor_col=%ld\n"
+                "scrolling_region_top=%d\n"
+                "scrolling_region_bottom=%d\n"
+                "scrolling_region_left=%d\n"
+                "scrolling_region_right=%d\n"
+                "scrolling_region_restricted=%d\n"
+                "decom=%d\n",
+                (int)impl->m_fold_viewport_active,
+                (long)impl->m_fold_viewport_top_abs,
+                impl->m_fold_viewport_active ? (long)impl->fold_viewport_top_rel() : -1L,
+                (int)impl->m_fold_pty_size_override,
+                (long)impl->m_fold_pty_reported_rows,
+                (long)impl->m_row_count,
+                (long)impl->m_column_count,
+                pty_rows,
+                pty_cols,
+                (long)impl->m_screen->insert_delta,
+                (long)impl->m_screen->cursor.row,
+                (long)(impl->m_screen->insert_delta + impl->m_screen->cursor.row),
+                (long)impl->m_screen->cursor.col,
+                impl->m_scrolling_region.top(),
+                impl->m_scrolling_region.bottom(),
+                impl->m_scrolling_region.left(),
+                impl->m_scrolling_region.right(),
+                (int)impl->m_scrolling_region.is_restricted(),
+                (int)impl->m_modes_private.DEC_ORIGIN()
+        );
+}
+catch (...)
+{
+        vte::log_exception();
+        return nullptr;
+}
