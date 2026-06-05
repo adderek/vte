@@ -392,6 +392,7 @@ Terminal::apply_fold_pty_size() noexcept
                         m_fold_viewport_active = false;
                         m_fold_pty_size_override = false;
                         m_fold_pty_reported_rows = 0;
+                        fold_content_scrollback_clear();
                         reset_scrolling_region();
                         /* Fall through to send full-screen PTY size. */
                 } else {
@@ -549,8 +550,11 @@ Terminal::on_fold_end(std::string const& raw_params)
          * new one. */
         auto pending = m_pending_folds.find(id);
         if (pending != m_pending_folds.end()) {
-                /* Archive the old fold before overwriting. */
+                /* Archive the old fold before overwriting; cap history to avoid unbounded growth. */
                 if (fold.end_row >= 0) {
+                        static constexpr size_t k_fold_history_max = 1024;
+                        if (m_fold_history.size() >= k_fold_history_max)
+                                m_fold_history.erase(m_fold_history.begin());
                         m_fold_history.push_back(fold);
                 }
                 fold = pending->second;
@@ -3295,9 +3299,13 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
                         ring_append(fill);
                 }
                 /* As output scrolls the terminal, the fold header approaches the top, so
-                 * the app gains more visible rows.  Send SIGWINCH if the count changed. */
-                if (m_fold_viewport_active)
+                 * the app gains more visible rows.  Send SIGWINCH if the count changed.
+                 * ring.delta() just advanced, so fold content scrollback virtual row
+                 * positions are now stale — discard it. */
+                if (m_fold_viewport_active) {
+                        fold_content_scrollback_clear();
                         apply_fold_pty_size();
+                }
                 /* Force scroll. */
                 adjust_adjustments();
         } else if (scrolling_region.top() == 0 && left == 0 && right == m_column_count - 1) {
@@ -3311,6 +3319,9 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
                 for (auto insert_at = bottom + 1; insert_at <= bottom + amount; insert_at++) {
                         ring_insert(insert_at, fill);
                 }
+                /* ring.delta() advanced; fold content scrollback virtual positions are stale. */
+                if (m_fold_viewport_active)
+                        fold_content_scrollback_clear();
                 /* Repaint the affected lines, which is _below_ the region, see
                  * https://gitlab.gnome.org/GNOME/vte/-/issues/131.
                  * No need to extend, set_hard_wrapped() took care of invalidating
@@ -3696,6 +3707,9 @@ Terminal::drop_scrollback()
 {
         /* Only for normal screen; alternate screen doesn't have a scrollback. */
         m_normal_screen.row_data->drop_scrollback(m_normal_screen.insert_delta);
+        /* ring.delta() just jumped to insert_delta; fold content scrollback virtual
+         * row positions are now stale — discard it. */
+        fold_content_scrollback_clear();
 
         if (m_screen == &m_normal_screen) {
                 queue_adjustment_value_changed(m_normal_screen.insert_delta);
@@ -11404,6 +11418,13 @@ Terminal::set_scrollback_lines(long lines)
                          "Setting scrollback lines to {}", lines);
 
 	m_scrollback_lines = lines;
+        /* Trim fold content scrollback to the new limit.  ring.delta() may also
+         * change below (row_data->resize), which would shift virtual row positions;
+         * easiest to clear now and let future scrolling rebuild it. */
+        if (!m_fold_content_scrollback.empty()) {
+                if ((vte::grid::row_t)m_fold_content_scrollback.size() > m_scrollback_lines)
+                        fold_content_scrollback_clear();
+        }
 
         /* The main screen gets the full scrollback buffer. */
         scrn = &m_normal_screen;
@@ -11611,6 +11632,14 @@ Terminal::reset(bool clear_tabstops,
                 m_screen->scroll_delta = -1;
                 queue_adjustment_value_changed(m_screen->insert_delta);
 		adjust_adjustments_full();
+                /* Clear fold state: ring was reset so all fold row indices are stale. */
+                m_fold_viewport_active = false;
+                m_fold_pty_size_override = false;
+                m_fold_pty_reported_rows = 0;
+                fold_content_scrollback_clear();
+                m_folds.clear();
+                m_fold_history.clear();
+                m_pending_folds.clear();
 	}
         /* DECSCUSR cursor style */
         set_cursor_style(CursorStyle::eTERMINAL_DEFAULT);

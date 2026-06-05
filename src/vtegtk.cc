@@ -9112,7 +9112,11 @@ try
                 "physical_cols=%ld\n"
                 "pty_rows=%d\n"
                 "pty_cols=%d\n"
+                "on_normal_screen=%d\n"
                 "insert_delta=%ld\n"
+                "normal_screen_insert_delta=%ld\n"
+                "normal_ring_delta=%ld\n"
+                "normal_ring_next=%ld\n"
                 "cursor_row=%ld\n"
                 "cursor_row_abs=%ld\n"
                 "cursor_col=%ld\n"
@@ -9131,7 +9135,11 @@ try
                 (long)impl->m_column_count,
                 pty_rows,
                 pty_cols,
+                (int)(impl->m_screen == &impl->m_normal_screen),
                 (long)impl->m_screen->insert_delta,
+                (long)impl->m_normal_screen.insert_delta,
+                (long)impl->m_normal_screen.row_data->delta(),
+                (long)impl->m_normal_screen.row_data->next(),
                 (long)impl->m_screen->cursor.row,
                 (long)(impl->m_screen->cursor.row - impl->m_screen->insert_delta),
                 (long)impl->m_screen->cursor.col,
