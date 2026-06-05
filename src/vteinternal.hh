@@ -67,6 +67,7 @@ static_assert(CHAR_BIT == 8, "Weird");
 #include "pty.hh"
 #include "utf8.hh"
 
+#include <deque>
 #include <list>
 #include <queue>
 #include <optional>
@@ -464,15 +465,24 @@ public:
 #endif
 
         /* Foldable sections (tilix extension). */
+        enum class FoldStatus : uint8_t {
+                none    = 0, /* unset — renders as neutral (backward-compat) */
+                success = 1,
+                warning = 2,
+                error   = 3,
+        };
+
         struct FoldSection {
                 std::string id;
                 std::string title;
                 std::string summary;
                 std::string group;
+                std::vector<std::string> tags; /* set at fold-end via tags=a,b,c */
                 vte::grid::row_t header_row{-1}; /* absolute row of the fold header line */
                 vte::grid::row_t end_row{-1};    /* exclusive: first row after hidden content */
                 long start_insert_delta{0};       /* insert_delta at fold-start time, for robust end_row calc */
                 bool collapsed{false};
+                FoldStatus status{FoldStatus::none}; /* set at fold-end; none = unset */
         };
         std::unordered_map<std::string, FoldSection> m_folds;
         /* When fold-start arrives for an ID that's already folded, we defer the
@@ -493,6 +503,7 @@ public:
         void emit_tilix_fold_start(std::string const& params);
         void emit_tilix_fold_end(std::string const& params);
         void set_fold_state(std::string const& id, vte::grid::row_t header_row, bool collapsed);
+        vte::color::rgb fold_header_bg_color(FoldSection const& f) const noexcept;
 
         /* Fold viewport: sandboxes an app inside a fold section.
          * Active between fold-start and fold-end. The scrolling region is
@@ -517,6 +528,25 @@ public:
 
         /* Push fold-adjusted (or full) winsize to PTY without touching m_row_count. */
         void apply_fold_pty_size() noexcept;
+
+        /* Lines evicted from the top of the fold viewport (ring_remove'd in scroll_text_up
+         * case 3 when DECSTBM restricts the region).  Stored oldest-first.  Presented to
+         * draw_rows / find_row_data as virtual abs rows below ring.delta() so the
+         * scrollbar can reach them. */
+        struct FoldScrollbackRow {
+                VteRowData data{};
+                FoldScrollbackRow() noexcept { _vte_row_data_init(&data); }
+                ~FoldScrollbackRow() { _vte_row_data_fini(&data); }
+                FoldScrollbackRow(FoldScrollbackRow const&) = delete;
+                FoldScrollbackRow& operator=(FoldScrollbackRow const&) = delete;
+                FoldScrollbackRow(FoldScrollbackRow&& o) noexcept : data(o.data) {
+                        o.data = VteRowData{};
+                }
+        };
+        std::deque<FoldScrollbackRow> m_fold_content_scrollback;
+
+        void fold_content_scrollback_push(VteRowData const* src);
+        void fold_content_scrollback_clear();
 
 	/* Screen data.  We support the normal screen, and an alternate
 	 * screen, which seems to be a DEC-specific feature. */
@@ -575,7 +605,10 @@ public:
 
         inline auto scroll_limit_lower() const noexcept
         {
-                return m_screen->row_data->delta();
+                auto lower = (vte::grid::row_t)m_screen->row_data->delta();
+                if (m_fold_viewport_active)
+                        lower -= (vte::grid::row_t)m_fold_content_scrollback.size();
+                return lower;
         }
 
         inline constexpr auto scroll_limit_upper() const noexcept

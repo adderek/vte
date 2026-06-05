@@ -9133,7 +9133,7 @@ try
                 pty_cols,
                 (long)impl->m_screen->insert_delta,
                 (long)impl->m_screen->cursor.row,
-                (long)(impl->m_screen->insert_delta + impl->m_screen->cursor.row),
+                (long)(impl->m_screen->cursor.row - impl->m_screen->insert_delta),
                 (long)impl->m_screen->cursor.col,
                 impl->m_scrolling_region.top(),
                 impl->m_scrolling_region.bottom(),

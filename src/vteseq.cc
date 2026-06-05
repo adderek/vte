@@ -6194,12 +6194,23 @@ Terminal::DECSTBM(vte::parser::Sequence const& seq)
         screen_cursor_set(screen, 0, 0);
 #endif
 
-        auto const top = seq.collect1(0, 1, 1, m_row_count);
-        auto const bottom = seq.collect1(seq.next(0), m_row_count, 1, m_row_count);
+        auto top    = seq.collect1(0, 1, 1, m_row_count);
+        auto bottom = seq.collect1(seq.next(0), m_row_count, 1, m_row_count);
 
         /* Ignore if not at least 2 lines */
         if (bottom <= top)
                 return;
+
+        /* When fold viewport is active the app's coordinate space is fold-relative
+         * (PTY reports only fold rows via SIGWINCH).  Offset into physical screen
+         * space so the scroll region lands inside the fold content area, not above it. */
+        if (m_fold_viewport_active && m_screen == &m_normal_screen) {
+                auto const fold_offset = static_cast<int>(fold_viewport_top_rel());
+                top    = std::clamp(top    + fold_offset, 1, static_cast<int>(m_row_count));
+                bottom = std::clamp(bottom + fold_offset, 1, static_cast<int>(m_row_count));
+                if (bottom <= top)
+                        return;
+        }
 
 	/* Set the right values. */
         m_scrolling_region.set_vertical(top - 1, bottom - 1);
