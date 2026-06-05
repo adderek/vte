@@ -468,6 +468,7 @@ public:
                 std::string id;
                 std::string title;
                 std::string summary;
+                std::string group;
                 vte::grid::row_t header_row{-1}; /* absolute row of the fold header line */
                 vte::grid::row_t end_row{-1};    /* exclusive: first row after hidden content */
                 long start_insert_delta{0};       /* insert_delta at fold-start time, for robust end_row calc */

@@ -262,20 +262,46 @@ Terminal::scroll_delta_pixel() const
         return round(m_screen->scroll_delta * m_cell_height);
 }
 
-/* Count hidden (folded) rows in the half-open range [from, to). */
+/* Count hidden (folded) rows in the half-open range [from, to).
+ * Overlapping collapsed folds (e.g. a parent fold and nested child folds)
+ * must be merged before counting so each row is counted at most once.
+ * pixel_to_row uses is_row_hidden() per-row (implicitly deduplicates);
+ * this function must agree with that walk or row_to_pixel / pixel_to_row
+ * become inverses only for non-overlapping fold configurations. */
 long
 Terminal::hidden_rows_in_range(vte::grid::row_t from, vte::grid::row_t to) const noexcept
 {
         if ((m_folds.empty() && m_fold_history.empty()) || from >= to) return 0;
-        long hidden = 0;
-        auto count_hidden = [&](FoldSection const& f) {
+        if (m_screen != &m_normal_screen) return 0;
+
+        /* Collect clipped hidden intervals. */
+        std::vector<std::pair<vte::grid::row_t, vte::grid::row_t>> ivs;
+        auto const ring_next = (vte::grid::row_t)m_screen->row_data->next();
+        auto add_iv = [&](FoldSection const& f) {
                 if (!f.collapsed || f.end_row < 0) return;
+                if ((vte::grid::row_t)f.end_row > ring_next) return; /* stale fold */
                 auto h_start = std::max(f.header_row + 1, from);
                 auto h_end   = std::min(f.end_row, to);
-                if (h_start < h_end) hidden += h_end - h_start;
+                if (h_start < h_end)
+                        ivs.emplace_back(h_start, h_end);
         };
-        for (auto const& [id, fold] : m_folds) count_hidden(fold);
-        for (auto const& fold : m_fold_history) count_hidden(fold);
+        for (auto const& [id, fold] : m_folds) add_iv(fold);
+        for (auto const& fold : m_fold_history) add_iv(fold);
+        if (ivs.empty()) return 0;
+
+        /* Merge overlapping intervals, then sum lengths. */
+        std::sort(ivs.begin(), ivs.end());
+        long hidden = 0;
+        auto cur = ivs[0];
+        for (size_t i = 1; i < ivs.size(); ++i) {
+                if (ivs[i].first <= cur.second)
+                        cur.second = std::max(cur.second, ivs[i].second);
+                else {
+                        hidden += cur.second - cur.first;
+                        cur = ivs[i];
+                }
+        }
+        hidden += cur.second - cur.first;
         return hidden;
 }
 
@@ -291,8 +317,15 @@ bool
 Terminal::is_row_hidden(vte::grid::row_t row) const noexcept
 {
         if (m_folds.empty() && m_fold_history.empty()) return false;
-        auto check_fold = [row](FoldSection const& f) {
+        /* Folds are a normal-screen concept; never hide rows on the alternate screen. */
+        if (m_screen != &m_normal_screen) return false;
+        /* Skip folds whose end_row lies beyond the current ring content — such folds
+         * reference rows from a previous ring generation (after ring reset or shrink)
+         * and must not hide newly-written rows that happen to share the same numbers. */
+        auto const ring_next = (vte::grid::row_t)m_screen->row_data->next();
+        auto check_fold = [row, ring_next](FoldSection const& f) {
                 return f.collapsed && f.end_row >= 0 &&
+                       (vte::grid::row_t)f.end_row <= ring_next &&
                        row > f.header_row && row < f.end_row;
         };
         for (auto const& [id, fold] : m_folds)
@@ -338,11 +371,24 @@ Terminal::apply_fold_pty_size() noexcept
 {
         if (!pty()) return;
         long rows = m_row_count;
-        if (m_fold_viewport_active) {
-                long vp_top = fold_viewport_top_rel();
-                if (vp_top < 0) vp_top = 0;
-                rows = m_row_count - vp_top;
-                if (rows < 1) rows = 1;
+        /* Fold viewport is a normal-screen concept: use normal screen's insert_delta
+         * so that alternate-screen entry/exit doesn't corrupt the PTY reported size. */
+        if (m_fold_viewport_active && m_screen == &m_normal_screen) {
+                /* Deactivate a stale viewport — one whose top_abs lies beyond the
+                 * current ring (indicates a ring reset or shrink since the fold started).
+                 * At fold-start top_abs == ring.next(), and ring.next() only grows, so
+                 * this guard never fires for a legitimately active fold. */
+                if (m_fold_viewport_top_abs > (vte::grid::row_t)m_screen->row_data->next()) {
+                        m_fold_viewport_active = false;
+                        m_fold_pty_size_override = false;
+                        m_fold_pty_reported_rows = 0;
+                        /* Fall through to send full-screen PTY size. */
+                } else {
+                        long vp_top = fold_viewport_top_rel();
+                        if (vp_top < 0) vp_top = 0;
+                        rows = m_row_count - vp_top;
+                        if (rows < 1) rows = 1;
+                }
         }
         /* Skip TIOCSWINSZ if nothing changed — avoids redundant SIGWINCH. */
         if (rows == m_fold_pty_reported_rows) return;
@@ -355,7 +401,7 @@ Terminal::apply_fold_pty_size() noexcept
 void
 Terminal::on_fold_start(std::string const& raw_params)
 {
-        std::string id, title;
+        std::string id, title, group;
         bool collapsed = false;
         /* cursor.row is the absolute row in the ring buffer. */
         auto const abs_row = m_screen->cursor.row;
@@ -370,8 +416,9 @@ Terminal::on_fold_start(std::string const& raw_params)
                 if (eq == std::string::npos) continue;
                 auto key = kv.substr(0, eq);
                 auto val = kv.substr(eq + 1);
-                if (key == "id")    id = val;
+                if (key == "id")         id    = val;
                 else if (key == "title") title = val;
+                else if (key == "group") group = val;
                 else if (key == "state") collapsed = (val == "1");
         }
 
@@ -383,6 +430,7 @@ Terminal::on_fold_start(std::string const& raw_params)
         if (existing != m_folds.end()) {
                 m_pending_folds[id].id          = id;
                 m_pending_folds[id].title       = title;
+                m_pending_folds[id].group       = group;
                 m_pending_folds[id].header_row  = abs_row;
                 m_pending_folds[id].start_insert_delta = m_screen->insert_delta;
                 m_pending_folds[id].collapsed   = collapsed;
@@ -393,6 +441,7 @@ Terminal::on_fold_start(std::string const& raw_params)
         FoldSection section;
         section.id          = id;
         section.title       = title;
+        section.group       = group;
         section.header_row  = abs_row;
         section.start_insert_delta = m_screen->insert_delta;
         section.collapsed   = collapsed;
@@ -459,6 +508,7 @@ Terminal::on_fold_end(std::string const& raw_params)
                 m_pending_folds.erase(pending);
                 /* Emit a fold-start signal so D layer picks up the new header_row. */
                 emit_tilix_fold_start("id=" + id + ";title=" + fold.title +
+                                      (fold.group.empty() ? "" : ";group=" + fold.group) +
                                       ";state=" + (fold.collapsed ? "1" : "0") +
                                       ";row=" + std::to_string(fold.header_row));
         }
@@ -543,6 +593,9 @@ Terminal::pixel_to_row(vte::view::coord_t y) const
                         if (!is_row_hidden(r)) ++vis;
                         ++r;
                 }
+                /* Skip hidden rows the walk may have landed on (e.g. inside a collapsed sibling). */
+                while (r < limit && is_row_hidden(r))
+                        ++r;
                 return r;
         } else {
                 /* Walk backward from scroll_floor counting visible rows. */
@@ -2511,8 +2564,8 @@ Terminal::apply_mouse_cursor()
                         m_real_widget->set_cursor(vte::platform::Widget::CursorType::eMousing);
                 } else if ((!m_folds.empty() || !m_fold_history.empty()) &&
                            m_mouse_last_position.x >= 0 &&
-                           m_mouse_last_position.x < 2 * m_cell_width) {
-                        /* Over fold-toggle area (first 2 columns): show hand cursor if on a header row. */
+                           m_mouse_last_position.x < 3 * m_cell_width) {
+                        /* Over fold-toggle area (first 3 columns: level digit + up-to-2-wide symbol): show hand cursor if on a header row. */
                         auto abs_row = pixel_to_row(m_mouse_last_position.y);
                         bool on_header = false;
                         for (auto const& [id, fold] : m_folds)
@@ -10149,19 +10202,19 @@ Terminal::draw_rows(VteScreen *screen_,
                                         if (other.header_row == f.header_row) continue;
                                         if (other.end_row >= 0 &&
                                             other.header_row < f.header_row &&
-                                            other.end_row >= f.header_row)
+                                            other.end_row > f.header_row)
                                                 ++fold_level;
                                 }
                                 for (auto const& other : m_fold_history) {
                                         if (other.header_row == f.header_row) continue;
                                         if (other.end_row >= 0 &&
                                             other.header_row < f.header_row &&
-                                            other.end_row >= f.header_row)
+                                            other.end_row > f.header_row)
                                                 ++fold_level;
                                 }
 
                                 /* For subsections (level > 0): draw level digit at col 0, symbol at col 1.
-                                 * For top-level (level == 0): draw symbol at col 0 as before. */
+                                 * For top-level (level == 0): draw symbol at col 0. */
                                 int symbol_col = 0;
                                 if (fold_level > 0) {
                                         vte::view::DrawingContext::TextRequest lreq;
@@ -10175,49 +10228,124 @@ Terminal::draw_rows(VteScreen *screen_,
                                         symbol_col = 1;
                                 }
 
-                                /* Draw ○ (empty/no content), ▶ (collapsed), or ▼ (expanded). */
+                                /* Draw ○ (empty/no content), ▶ (collapsed), or ▼ (expanded).
+                                 * Measure actual display width (ambiguous chars may be 2-wide). */
                                 bool const fold_is_empty = (f.end_row <= f.header_row);
+                                gunichar const sym_char = fold_is_empty ? 0x25CB   /* ○ */
+                                                        : f.collapsed   ? 0x25B6   /* ▶ */
+                                                        :                 0x25BC;  /* ▼ */
+                                int const sym_width = std::max(1, (int)_vte_unichar_width(sym_char, m_utf8_ambiguous_width));
                                 vte::view::DrawingContext::TextRequest treq;
-                                treq.c        = fold_is_empty ? 0x25CB   /* ○ */
-                                              : f.collapsed   ? 0x25B6   /* ▶ */
-                                              :                 0x25BC;  /* ▼ */
-                                treq.x        = (int)(symbol_col * column_width);
-                                treq.y        = y;
-                                treq.columns  = 1;
-                                treq.mirror   = 0;
+                                treq.c          = sym_char;
+                                treq.x          = (int)(symbol_col * column_width);
+                                treq.y          = y;
+                                treq.columns    = sym_width;
+                                treq.mirror     = 0;
                                 treq.box_mirror = 0;
                                 m_draw.draw_text(&treq, 1, VTE_ATTR_BOLD_MASK, fg);
 
-                                /* Draw title + summary at right side (if space). */
-                                if (!f.title.empty() || !f.summary.empty()) {
-                                        auto info = f.title;
-                                        if (!info.empty() && !f.summary.empty()) info += " ";
-                                        if (!f.summary.empty()) info += "[" + f.summary + "]";
+                                /* Three-part header: left (title) · centre (group) · right ([summary]).
+                                 * Centre is anchored at the midpoint of the content area.
+                                 * Minimum 2-column gap between any two adjacent parts.
+                                 * Parts that don't fit are truncated with U+2026 (…). */
+                                int const content_start = symbol_col + sym_width + 1;
+                                int const W = (int)column_count - content_start;
 
-                                        /* First pass: measure display columns of info (UTF-8 aware). */
-                                        vte::grid::column_t info_cols = 0;
-                                        for (char const* p = info.c_str(); *p; p = g_utf8_next_char(p)) {
-                                                gunichar uc = g_utf8_get_char(p);
-                                                info_cols += _vte_unichar_width(uc, m_utf8_ambiguous_width);
+                                if (W > 0) {
+                                        std::string const right_str = f.summary.empty() ? "" : "[" + f.summary + "]";
+                                        std::string const& left_str = f.title;
+                                        std::string const& mid_str  = f.group;
+
+                                        /* Measure display width of a UTF-8 string. */
+                                        auto measure = [&](std::string const& s) -> int {
+                                                int w = 0;
+                                                for (char const* p = s.c_str(); *p; p = g_utf8_next_char(p))
+                                                        w += (int)_vte_unichar_width(g_utf8_get_char(p), m_utf8_ambiguous_width);
+                                                return w;
+                                        };
+
+                                        /* Draw s at absolute column start_col, capped at max_w cols.
+                                         * Appends U+2026 when the string is wider than max_w. */
+                                        auto draw_part = [&](std::string const& s, int start_col, int max_w) {
+                                                if (s.empty() || max_w <= 0) return;
+                                                max_w = std::min(max_w, (int)column_count - start_col);
+                                                bool const trunc = (measure(s) > max_w);
+                                                int const limit = trunc ? max_w - 1 : max_w;
+                                                int cur = 0;
+                                                for (char const* p = s.c_str(); *p && cur < limit; p = g_utf8_next_char(p)) {
+                                                        gunichar uc = g_utf8_get_char(p);
+                                                        int cw = (int)_vte_unichar_width(uc, m_utf8_ambiguous_width);
+                                                        if (cur + cw > limit) break;
+                                                        vte::view::DrawingContext::TextRequest ireq;
+                                                        ireq.c = uc; ireq.columns = cw;
+                                                        ireq.x = (int)((start_col + cur) * column_width);
+                                                        ireq.y = y; ireq.mirror = 0; ireq.box_mirror = 0;
+                                                        m_draw.draw_text(&ireq, 1, 0, fg);
+                                                        cur += cw;
+                                                }
+                                                if (trunc) {
+                                                        vte::view::DrawingContext::TextRequest ireq;
+                                                        ireq.c = 0x2026; ireq.columns = 1;
+                                                        ireq.x = (int)((start_col + cur) * column_width);
+                                                        ireq.y = y; ireq.mirror = 0; ireq.box_mirror = 0;
+                                                        m_draw.draw_text(&ireq, 1, 0, fg);
+                                                }
+                                        };
+
+                                        constexpr int GAP = 2;
+                                        int const MID = W / 2;
+                                        int const lw = measure(left_str);
+                                        int const mw = measure(mid_str);
+                                        int const rw = measure(right_str);
+                                        bool const has_L = lw > 0;
+                                        bool const has_M = mw > 0;
+                                        bool const has_R = rw > 0;
+
+                                        /* Content-relative placement (x, width). */
+                                        int l_x = 0, l_w = 0;
+                                        int m_x = 0, m_w = 0;
+                                        int r_x = 0, r_w = 0;
+
+                                        if (has_L && !has_M && !has_R) {
+                                                l_x = 0; l_w = std::min(lw, W);
+                                        } else if (!has_L && has_M && !has_R) {
+                                                m_w = std::min(mw, W);
+                                                m_x = std::max(0, std::min(MID - m_w / 2, W - m_w));
+                                        } else if (!has_L && !has_M && has_R) {
+                                                r_w = std::min(rw, W); r_x = W - r_w;
+                                        } else if (has_L && !has_M && has_R) {
+                                                /* L + R: no midpoint constraint; L may cross midpoint. */
+                                                if (lw + GAP + rw <= W) {
+                                                        l_x = 0; l_w = lw;
+                                                        r_x = W - rw; r_w = rw;
+                                                } else {
+                                                        r_w = std::max(1, std::min(rw, W - GAP - 1));
+                                                        r_x = W - r_w;
+                                                        l_w = std::max(0, std::min(lw, r_x - GAP));
+                                                        l_x = 0;
+                                                }
+                                        } else if (!has_L && has_M && has_R) {
+                                                r_w = std::max(1, std::min(rw, W - GAP - 1));
+                                                r_x = W - r_w;
+                                                m_w = std::min(mw, r_x - GAP);
+                                                m_x = std::max(0, std::min(MID - m_w / 2, r_x - GAP - m_w));
+                                        } else if (has_L && has_M && !has_R) {
+                                                m_w = std::min(mw, W - GAP - 1);
+                                                m_x = std::max(GAP + 1, std::min(MID - m_w / 2, W - m_w));
+                                                l_w = std::max(0, std::min(lw, m_x - GAP));
+                                                l_x = 0;
+                                        } else if (has_L && has_M && has_R) {
+                                                r_w = std::max(1, std::min(rw, W - GAP * 2 - 2));
+                                                r_x = W - r_w;
+                                                m_w = std::min(mw, r_x - GAP - GAP - 1);
+                                                m_x = std::max(GAP + 1, std::min(MID - m_w / 2, r_x - GAP - m_w));
+                                                l_w = std::max(0, std::min(lw, m_x - GAP));
+                                                l_x = 0;
                                         }
-                                        vte::grid::column_t max_cols = column_count / 2;
-                                        if (info_cols > max_cols) info_cols = max_cols;
-                                        vte::grid::column_t start_col = column_count - info_cols;
-                                        vte::grid::column_t cur_col = 0;
-                                        for (char const* p = info.c_str(); *p && cur_col < max_cols; p = g_utf8_next_char(p)) {
-                                                gunichar uc = g_utf8_get_char(p);
-                                                int w = _vte_unichar_width(uc, m_utf8_ambiguous_width);
-                                                if (cur_col + w > max_cols) break;
-                                                vte::view::DrawingContext::TextRequest ireq;
-                                                ireq.c = uc;
-                                                ireq.columns = w;
-                                                ireq.x = (int)((start_col + cur_col) * column_width);
-                                                ireq.y = y;
-                                                ireq.mirror = 0;
-                                                ireq.box_mirror = 0;
-                                                m_draw.draw_text(&ireq, 1, 0, fg);
-                                                cur_col += w;
-                                        }
+
+                                        if (l_w > 0) draw_part(left_str,  content_start + l_x, l_w);
+                                        if (m_w > 0) draw_part(mid_str,   content_start + m_x, m_w);
+                                        if (r_w > 0) draw_part(right_str, content_start + r_x, r_w);
                                 }
                         }
                 }

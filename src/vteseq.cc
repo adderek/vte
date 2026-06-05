@@ -330,6 +330,10 @@ Terminal::switch_screen(VteScreen *new_screen)
 
         /* Make sure the ring is large enough */
         ensure_row();
+        /* Re-apply fold-adjusted PTY size: the fold viewport is a normal-screen concept,
+         * so switching screens changes whether the adjustment applies. */
+        if (m_fold_viewport_active)
+                apply_fold_pty_size();
 }
 
 /* Switch to alternate screen. */
