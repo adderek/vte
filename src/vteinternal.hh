@@ -606,7 +606,9 @@ public:
         inline auto scroll_limit_lower() const noexcept
         {
                 auto lower = (vte::grid::row_t)m_screen->row_data->delta();
-                if (m_fold_viewport_active)
+                /* Fold scrollback is a normal-screen concept; don't adjust when on
+                 * the alternate screen (m_fold_viewport_active can be true there). */
+                if (m_fold_viewport_active && m_screen == &m_normal_screen)
                         lower -= (vte::grid::row_t)m_fold_content_scrollback.size();
                 return lower;
         }

@@ -345,8 +345,10 @@ Terminal::vis_to_phys(long visual_offset) const noexcept
         auto const ring_start = (vte::grid::row_t)m_screen->row_data->delta();
 
         /* Handle fold content scrollback buffer: virtual rows below ring_start.
-         * visual_offset 0..(buf_size-1) map to physical ring_start-buf_size..ring_start-1. */
-        if (m_fold_viewport_active && !m_fold_content_scrollback.empty()) {
+         * visual_offset 0..(buf_size-1) map to physical ring_start-buf_size..ring_start-1.
+         * Fold scrollback is normal-screen-only; skip on alternate screen. */
+        if (m_fold_viewport_active && !m_fold_content_scrollback.empty() &&
+            m_screen == &m_normal_screen) {
                 auto const buf_size = (long)m_fold_content_scrollback.size();
                 if (visual_offset < buf_size)
                         return ring_start - buf_size + visual_offset;
@@ -423,9 +425,10 @@ Terminal::fold_content_scrollback_clear()
 {
         if (m_fold_content_scrollback.empty())
                 return;
-        /* If scroll_delta is in virtual territory, snap it back to ring bottom. */
-        auto const ring_delta = (vte::grid::row_t)m_screen->row_data->delta();
-        if ((vte::grid::row_t)m_screen->scroll_delta < ring_delta)
+        /* Fold scrollback is a normal-screen concept: always use m_normal_screen
+         * for the snap check, even if the alternate screen is currently active. */
+        auto const ring_delta = (vte::grid::row_t)m_normal_screen.row_data->delta();
+        if ((vte::grid::row_t)m_normal_screen.scroll_delta < ring_delta)
                 queue_adjustment_value_changed(ring_delta);
         m_fold_content_scrollback.clear();
         queue_adjustment_changed();
@@ -435,6 +438,10 @@ Terminal::fold_content_scrollback_clear()
 void
 Terminal::on_fold_start(std::string const& raw_params)
 {
+        /* Fold mechanics reference normal-screen row indices; ignore OSC emitted
+         * while on the alternate screen (e.g. from a full-screen app). */
+        if (m_screen != &m_normal_screen) return;
+
         std::string id, title, group;
         /* cursor.row is the absolute row in the ring buffer. */
         auto const abs_row = m_screen->cursor.row;
@@ -521,6 +528,8 @@ parse_fold_tags(std::string const& s)
 void
 Terminal::on_fold_end(std::string const& raw_params)
 {
+        if (m_screen != &m_normal_screen) return;
+
         std::string id, summary, status_str, tags_str;
 
         std::string::size_type pos = 0;
@@ -591,6 +600,24 @@ Terminal::on_fold_end(std::string const& raw_params)
                  * without this reset the offset coordinates linger and confine subsequent
                  * command output to the now-hidden fold content rows. */
                 reset_scrolling_region();
+        }
+
+        /* Evict out-of-scrollback completed folds so m_folds doesn't grow without
+         * bound when the application uses unique IDs (common per-command pattern).
+         * "Out of scrollback" = end_row is before ring.delta() so the rows are gone. */
+        static constexpr size_t k_fold_map_max = 2048;
+        if (m_folds.size() > k_fold_map_max) {
+                auto const ring_start = (vte::grid::row_t)m_screen->row_data->delta();
+                for (auto it2 = m_folds.begin(); it2 != m_folds.end(); ) {
+                        auto const& f = it2->second;
+                        if (f.end_row >= 0 && (vte::grid::row_t)f.end_row < ring_start) {
+                                it2 = m_folds.erase(it2);
+                                if (m_folds.size() <= k_fold_map_max / 2)
+                                        break;
+                        } else {
+                                ++it2;
+                        }
+                }
         }
 
         /* Always repaint: status color changes whether fold is expanded or collapsed. */
@@ -1006,8 +1033,10 @@ Terminal::invalidate_all()
 VteRowData const*
 Terminal::find_row_data(vte::grid::row_t row) const
 {
-        /* Check fold content scrollback buffer (virtual rows below ring.delta()). */
-        if (m_fold_viewport_active && !m_fold_content_scrollback.empty()) {
+        /* Check fold content scrollback buffer (virtual rows below ring.delta()).
+         * Fold scrollback belongs to the normal screen; skip on alternate screen. */
+        if (m_fold_viewport_active && !m_fold_content_scrollback.empty() &&
+            m_screen == &m_normal_screen) {
                 auto const ring_delta = (vte::grid::row_t)m_screen->row_data->delta();
                 auto const buf_size   = (vte::grid::row_t)m_fold_content_scrollback.size();
                 auto const virt_start = ring_delta - buf_size;
@@ -3300,9 +3329,11 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
                 }
                 /* As output scrolls the terminal, the fold header approaches the top, so
                  * the app gains more visible rows.  Send SIGWINCH if the count changed.
-                 * ring.delta() just advanced, so fold content scrollback virtual row
-                 * positions are now stale — discard it. */
-                if (m_fold_viewport_active) {
+                 * ring.delta() just advanced (normal screen), so fold content scrollback
+                 * virtual row positions are now stale — discard it.  Only relevant when
+                 * on the normal screen; alternate-screen scrolling doesn't affect the
+                 * normal-screen ring or fold scrollback positions. */
+                if (m_fold_viewport_active && m_screen == &m_normal_screen) {
                         fold_content_scrollback_clear();
                         apply_fold_pty_size();
                 }
@@ -3319,8 +3350,10 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
                 for (auto insert_at = bottom + 1; insert_at <= bottom + amount; insert_at++) {
                         ring_insert(insert_at, fill);
                 }
-                /* ring.delta() advanced; fold content scrollback virtual positions are stale. */
-                if (m_fold_viewport_active)
+                /* ring.delta() advanced (normal screen); fold content scrollback virtual
+                 * positions are stale — discard.  Alternate-screen scroll doesn't affect
+                 * normal-screen ring, so skip the clear when on the alternate screen. */
+                if (m_fold_viewport_active && m_screen == &m_normal_screen)
                         fold_content_scrollback_clear();
                 /* Repaint the affected lines, which is _below_ the region, see
                  * https://gitlab.gnome.org/GNOME/vte/-/issues/131.
@@ -3342,6 +3375,7 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
                 // modify ring_remove() and ring_insert() to take an "amount" parameter.
                 bool const is_fold_viewport_scroll =
                         m_fold_viewport_active &&
+                        m_screen == &m_normal_screen &&
                         top == m_screen->insert_delta + fold_viewport_top_rel() &&
                         m_scrollback_lines > 0;
                 bool adj_changed = false;
@@ -8388,9 +8422,12 @@ Terminal::apply_font_metrics(int cell_width_unscaled,
                                         m_column_count,
                                         m_cell_height_unscaled,
                                         m_cell_width_unscaled);
-                        /* Re-apply fold-adjusted winsize if a fold viewport is active. */
-                        if (m_fold_viewport_active)
+                        /* Re-apply fold-adjusted winsize if a fold viewport is active.
+                         * Reset cached value first: full rows were sent above. */
+                        if (m_fold_viewport_active) {
+                                m_fold_pty_reported_rows = 0;
                                 apply_fold_pty_size();
+                        }
                 }
 
                 if (widget())
@@ -8686,7 +8723,8 @@ Terminal::screen_set_size(VteScreen *screen_,
 	VteVisualPosition below_viewport;
 	VteVisualPosition below_current_paragraph;
         VteVisualPosition selection_start, selection_end;
-	VteVisualPosition *markers[7];
+        VteVisualPosition fold_vp_marker{};
+	VteVisualPosition *markers[8];
         gboolean was_scrolled_to_top = (long(ceil(screen_->scroll_delta)) == long(ring->delta()));
         gboolean was_scrolled_to_bottom = ((long) screen_->scroll_delta == screen_->insert_delta);
 	glong old_top_lines;
@@ -8731,8 +8769,20 @@ Terminal::screen_set_size(VteScreen *screen_,
 
 	old_top_lines = below_current_paragraph.row - screen_->insert_delta;
 
-	if (do_rewrap && old_columns != m_column_count)
+        /* Track fold viewport top through rewrap so the fold header survives a column resize.
+         * Only applies to normal screen — fold state is always normal-screen-relative. */
+        if (do_rewrap && old_columns != m_column_count &&
+            m_fold_viewport_active && screen_ == &m_normal_screen) {
+                fold_vp_marker.row = m_fold_viewport_top_abs;
+                fold_vp_marker.col = 0;
+                markers[6] = &fold_vp_marker;
+        }
+
+	if (do_rewrap && old_columns != m_column_count) {
 		ring->rewrap(m_column_count, markers);
+                if (markers[6] != nullptr)
+                        m_fold_viewport_top_abs = fold_vp_marker.row;
+        }
 
 	if (long(ring->length()) > m_row_count) {
 		/* The content won't fit without scrollbars. Before figuring out the position, we might need to
@@ -8860,6 +8910,22 @@ Terminal::set_size(long columns,
 
 		/* Resize the normal screen and (if rewrapping is enabled) rewrap it even if the alternate screen is visible: bug 415277 */
 		screen_set_size(&m_normal_screen, old_columns, old_rows, m_rewrap_on_resize);
+                /* ring::rewrap() renumbers all rows; fold scrollback content and per-fold
+                 * row indices in m_folds are stale and must be discarded.
+                 * m_fold_viewport_top_abs was remapped through ring::rewrap() markers
+                 * in screen_set_size(); it is -1 if the header row was outside the ring. */
+                if (m_rewrap_on_resize && old_columns != m_column_count) {
+                        if (m_fold_viewport_active && m_fold_viewport_top_abs < 0) {
+                                /* Remap failed: fold header no longer in ring — deactivate. */
+                                m_fold_viewport_active = false;
+                                m_fold_pty_size_override = false;
+                                m_fold_pty_reported_rows = 0;
+                        }
+                        fold_content_scrollback_clear();
+                        m_folds.clear();
+                        m_fold_history.clear();
+                        m_pending_folds.clear();
+                }
 		/* Resize the alternate screen if it's the current one, but never rewrap it: bug 336238 comment 60 */
 		if (m_screen == &m_alternate_screen)
 			screen_set_size(&m_alternate_screen, old_columns, old_rows, false);
@@ -8890,9 +8956,14 @@ Terminal::set_size(long columns,
         /* Our visible text changed. */
         emit_text_modified();
 
-        /* Re-apply fold-adjusted winsize after any physical resize. */
-        if (m_fold_viewport_active)
+        /* Re-apply fold-adjusted winsize after any physical resize.
+         * pty()->set_size() above sent the full rows; reset the cached value so
+         * apply_fold_pty_size() always resends the fold-adjusted size (skipping
+         * it when only columns changed would leave the PTY at the wrong row count). */
+        if (m_fold_viewport_active) {
+                m_fold_pty_reported_rows = 0;
                 apply_fold_pty_size();
+        }
 }
 
 void
