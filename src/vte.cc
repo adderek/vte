@@ -3324,17 +3324,30 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
                  * next branch, but is a bit faster, and speed does matter in this very common case. */
                 m_screen->insert_delta += amount;
                 m_screen->cursor.row += amount;
+                /* When a fold viewport is active, save any ring rows that are about to be
+                 * evicted into fold_content_scrollback so the user can still scroll back to
+                 * them during fold execution.  Virtual positions of existing fold scrollback
+                 * rows shift automatically as ring.delta() advances — no stale-ness issue. */
+                if (m_fold_viewport_active && m_screen == &m_normal_screen &&
+                    m_scrollback_lines > 0) {
+                        long const ring_cap  = (long)m_scrollback_lines + m_row_count;
+                        long const free_slots = ring_cap - (long)m_screen->row_data->length();
+                        long const evictions  = amount - MAX(0L, free_slots);
+                        for (long i = 0; i < evictions; i++) {
+                                auto const evict_row = (vte::grid::row_t)m_screen->row_data->delta() + (vte::grid::row_t)i;
+                                VteRowData const* evicted = m_screen->row_data->index(evict_row);
+                                if (evicted) fold_content_scrollback_push(evicted);
+                        }
+                }
                 while (amount--) {
                         ring_append(fill);
                 }
                 /* As output scrolls the terminal, the fold header approaches the top, so
-                 * the app gains more visible rows.  Send SIGWINCH if the count changed.
-                 * ring.delta() just advanced (normal screen), so fold content scrollback
-                 * virtual row positions are now stale — discard it.  Only relevant when
-                 * on the normal screen; alternate-screen scrolling doesn't affect the
-                 * normal-screen ring or fold scrollback positions. */
+                 * the app gains more visible rows — send SIGWINCH if the count changed.
+                 * Do NOT clear fold_content_scrollback: virtual positions remain valid as
+                 * ring.delta() advances (find_row_data accounts for the shift).  Alternate-
+                 * screen scrolling does not affect normal-screen ring or fold scrollback. */
                 if (m_fold_viewport_active && m_screen == &m_normal_screen) {
-                        fold_content_scrollback_clear();
                         apply_fold_pty_size();
                 }
                 /* Force scroll. */
@@ -3347,14 +3360,22 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
                 /* Scroll (and add to history) by inserting new lines. */
                 m_screen->insert_delta += amount;
                 m_screen->cursor.row += amount;
+                /* Save rows about to be evicted (same rationale as the unrestricted branch). */
+                if (m_fold_viewport_active && m_screen == &m_normal_screen &&
+                    m_scrollback_lines > 0) {
+                        long const ring_cap  = (long)m_scrollback_lines + m_row_count;
+                        long const free_slots = ring_cap - (long)m_screen->row_data->length();
+                        long const evictions  = amount - MAX(0L, free_slots);
+                        for (long i = 0; i < evictions; i++) {
+                                auto const evict_row = (vte::grid::row_t)m_screen->row_data->delta() + (vte::grid::row_t)i;
+                                VteRowData const* evicted = m_screen->row_data->index(evict_row);
+                                if (evicted) fold_content_scrollback_push(evicted);
+                        }
+                }
                 for (auto insert_at = bottom + 1; insert_at <= bottom + amount; insert_at++) {
                         ring_insert(insert_at, fill);
                 }
-                /* ring.delta() advanced (normal screen); fold content scrollback virtual
-                 * positions are stale — discard.  Alternate-screen scroll doesn't affect
-                 * normal-screen ring, so skip the clear when on the alternate screen. */
-                if (m_fold_viewport_active && m_screen == &m_normal_screen)
-                        fold_content_scrollback_clear();
+                /* Do NOT clear fold_content_scrollback — virtual positions stay valid. */
                 /* Repaint the affected lines, which is _below_ the region, see
                  * https://gitlab.gnome.org/GNOME/vte/-/issues/131.
                  * No need to extend, set_hard_wrapped() took care of invalidating
