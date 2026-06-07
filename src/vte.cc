@@ -2491,20 +2491,20 @@ Terminal::adjust_adjustments_full()
 void
 Terminal::scroll_lines(long lines)
 {
-	double destination;
 	_vte_debug_print(vte::debug::category::ADJ,
                          "Scrolling {} lines",
                          lines);
-	/* Calculate the ideal position where we want to be before clamping. */
-	destination = m_screen->scroll_delta;
-        /* Snap to whole cell offset. */
-        if (lines > 0)
-                destination = floor(destination);
-        else if (lines < 0)
-                destination = ceil(destination);
-	destination += lines;
-	/* Tell the scrollbar to adjust itself. */
-	queue_adjustment_value_changed_clamped(destination);
+        /* Work in visual-row space so collapsed folds are skipped.
+         * Scrolling N physical rows into a collapsed fold would show a blank
+         * screen; instead convert to visual offset, add lines, then convert
+         * back to the physical row.  This mirrors vadjustment_value_changed()
+         * which already uses vis_to_phys() for scrollbar-driven scrolling. */
+        auto const lower = scroll_limit_lower();
+        /* Snap to whole-row boundary in the direction of travel. */
+        auto const phys = (vte::grid::row_t)(lines < 0 ? ceil(m_screen->scroll_delta)
+                                                        : floor(m_screen->scroll_delta));
+        auto const vis = (long)(phys - lower) - hidden_rows_before(phys) + lines;
+        queue_adjustment_value_changed_clamped(double(vis_to_phys(vis)));
 }
 
 /* Scroll so that the scroll delta is the minimum value. */
@@ -11173,9 +11173,13 @@ Terminal::widget_mouse_scroll(vte::platform::ScrollEvent const& event)
 		g_free (normal);
                 return true;
 	} else if (m_fallback_scrolling) {
-		/* Perform a history scroll. */
-                double dcnt = m_screen->scroll_delta + v * m_mouse_smooth_scroll_y_delta;
-		queue_adjustment_value_changed_clamped(dcnt);
+		/* Perform a history scroll. Work in visual-row space so that
+                 * collapsed folds are skipped, matching scroll_lines() behaviour. */
+                auto const lower = scroll_limit_lower();
+                auto const phys = (vte::grid::row_t)m_screen->scroll_delta;
+                auto const vis = (long)(phys - lower) - hidden_rows_before(phys);
+                auto const new_vis = vis + (long)round(v * m_mouse_smooth_scroll_y_delta);
+                queue_adjustment_value_changed_clamped(double(vis_to_phys(new_vis)));
                 m_mouse_smooth_scroll_y_delta = 0;
                 return true;
 	}
