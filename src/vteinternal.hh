@@ -500,8 +500,11 @@ public:
 
         void on_fold_start(std::string const& params);
         void on_fold_end(std::string const& params);
+        void deactivate_fold_viewport(char const* reason);
+        bool evict_stale_folds();
         void emit_tilix_fold_start(std::string const& params);
         void emit_tilix_fold_end(std::string const& params);
+        void emit_tilix_folds_cleared();
         void set_fold_state(std::string const& id, vte::grid::row_t header_row, bool collapsed);
         vte::color::rgb fold_header_bg_color(FoldSection const& f) const noexcept;
 
@@ -546,7 +549,7 @@ public:
         std::deque<FoldScrollbackRow> m_fold_content_scrollback;
 
         void fold_content_scrollback_push(VteRowData const* src);
-        void fold_content_scrollback_clear();
+        void fold_content_scrollback_clear(const char* reason = "unknown");
 
 	/* Screen data.  We support the normal screen, and an alternate
 	 * screen, which seems to be a DEC-specific feature. */

@@ -2159,6 +2159,25 @@ vte_terminal_class_init(VteTerminalClass *klass)
                                    g_cclosure_marshal_VOID__STRINGv);
 
         /**
+         * VteTerminal::tilix-folds-cleared:
+         * @terminal: the object which received the signal
+         *
+         * Emitted when all fold state is discarded (e.g. on rewrap or hard reset),
+         * so that the D layer can synchronise its mirror state.
+         */
+        signals[SIGNAL_TILIX_FOLDS_CLEARED] =
+                g_signal_new(I_("tilix-folds-cleared"),
+                             G_OBJECT_CLASS_TYPE(klass),
+                             G_SIGNAL_RUN_LAST,
+                             0,
+                             nullptr, nullptr,
+                             g_cclosure_marshal_VOID__VOID,
+                             G_TYPE_NONE, 0);
+        g_signal_set_va_marshaller(signals[SIGNAL_TILIX_FOLDS_CLEARED],
+                                   G_OBJECT_CLASS_TYPE(klass),
+                                   g_cclosure_marshal_VOID__VOIDv);
+
+        /**
          * VteTerminal::setup-context-menu:
          * @terminal: the object which received the signal
          * @context: (nullable) (type Vte.EventContext): the context
@@ -9108,6 +9127,8 @@ try
                 "fold_viewport_top_rel=%ld\n"
                 "fold_pty_size_override=%d\n"
                 "fold_pty_reported_rows=%ld\n"
+                "fold_content_scrollback_size=%zu\n"
+                "scrollback_lines=%ld\n"
                 "physical_rows=%ld\n"
                 "physical_cols=%ld\n"
                 "pty_rows=%d\n"
@@ -9117,6 +9138,7 @@ try
                 "normal_screen_insert_delta=%ld\n"
                 "normal_ring_delta=%ld\n"
                 "normal_ring_next=%ld\n"
+                "scroll_delta=%ld\n"
                 "cursor_row=%ld\n"
                 "cursor_row_abs=%ld\n"
                 "cursor_col=%ld\n"
@@ -9131,6 +9153,8 @@ try
                 impl->m_fold_viewport_active ? (long)impl->fold_viewport_top_rel() : -1L,
                 (int)impl->m_fold_pty_size_override,
                 (long)impl->m_fold_pty_reported_rows,
+                impl->m_fold_content_scrollback.size(),
+                (long)impl->m_scrollback_lines,
                 (long)impl->m_row_count,
                 (long)impl->m_column_count,
                 pty_rows,
@@ -9140,6 +9164,7 @@ try
                 (long)impl->m_normal_screen.insert_delta,
                 (long)impl->m_normal_screen.row_data->delta(),
                 (long)impl->m_normal_screen.row_data->next(),
+                (long)impl->m_normal_screen.scroll_delta,
                 (long)impl->m_screen->cursor.row,
                 (long)(impl->m_screen->cursor.row - impl->m_screen->insert_delta),
                 (long)impl->m_screen->cursor.col,

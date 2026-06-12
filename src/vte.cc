@@ -355,7 +355,7 @@ Terminal::vis_to_phys(long visual_offset) const noexcept
                 visual_offset -= buf_size;
         }
 
-        if (m_folds.empty())
+        if (m_folds.empty() && m_fold_history.empty())
                 return ring_start + visual_offset;
 
         vte::grid::row_t lo = ring_start;
@@ -394,7 +394,7 @@ Terminal::apply_fold_pty_size() noexcept
                         m_fold_viewport_active = false;
                         m_fold_pty_size_override = false;
                         m_fold_pty_reported_rows = 0;
-                        fold_content_scrollback_clear();
+                        fold_content_scrollback_clear("fold-header-beyond-ring");
                         reset_scrolling_region();
                         /* Fall through to send full-screen PTY size. */
                 } else {
@@ -414,6 +414,8 @@ Terminal::apply_fold_pty_size() noexcept
 void
 Terminal::fold_content_scrollback_push(VteRowData const* src)
 {
+        if (m_scrollback_lines <= 0)
+                return;
         while ((vte::grid::row_t)m_fold_content_scrollback.size() >= m_scrollback_lines)
                 m_fold_content_scrollback.pop_front();
         m_fold_content_scrollback.emplace_back();
@@ -421,10 +423,16 @@ Terminal::fold_content_scrollback_push(VteRowData const* src)
 }
 
 void
-Terminal::fold_content_scrollback_clear()
+Terminal::fold_content_scrollback_clear(const char* reason)
 {
         if (m_fold_content_scrollback.empty())
                 return;
+        _vte_debug_print(vte::debug::category::MISC,
+                         "tilix-vte: fold_content_scrollback_clear: discarding {} rows "
+                         "(fold_active={}, reason={})",
+                         m_fold_content_scrollback.size(),
+                         (int)m_fold_viewport_active,
+                         reason);
         /* Fold scrollback is a normal-screen concept: always use m_normal_screen
          * for the snap check, even if the alternate screen is currently active. */
         auto const ring_delta = (vte::grid::row_t)m_normal_screen.row_data->delta();
@@ -432,6 +440,58 @@ Terminal::fold_content_scrollback_clear()
                 queue_adjustment_value_changed(ring_delta);
         m_fold_content_scrollback.clear();
         queue_adjustment_changed();
+}
+
+/* Deactivate the fold viewport: restore full PTY winsize and scroll region.
+ * Safe to call when the viewport is not active. */
+void
+Terminal::deactivate_fold_viewport(char const* reason)
+{
+        if (!m_fold_viewport_active)
+                return;
+        fold_content_scrollback_clear(reason);
+        m_fold_pty_size_override = false;
+        m_fold_viewport_active = false;
+        m_fold_pty_reported_rows = 0;  /* force next apply to send actual size */
+        apply_fold_pty_size();
+        /* Reset any DECSTBM offset that was applied while the viewport was active.
+         * The shell will re-establish its scrolling region via DECSTBM if needed;
+         * without this reset the offset coordinates linger and confine subsequent
+         * command output to the now-hidden fold content rows. */
+        reset_scrolling_region();
+}
+
+/* Evict folds whose rows scrolled out of the ring so m_folds doesn't grow
+ * without bound: completed folds below scrollback, and abandoned open folds
+ * (no fold-end ever arrived) whose header left the ring.  The latter matters
+ * because any program writing to the terminal can emit fold-start with unique
+ * IDs and never end them — without eviction that is a memory DoS.
+ * Returns true if the map is within the cap afterwards. */
+bool
+Terminal::evict_stale_folds()
+{
+        static constexpr size_t k_fold_map_max = 2048;
+        if (m_folds.size() <= k_fold_map_max)
+                return true;
+        auto const ring_start = (vte::grid::row_t)m_normal_screen.row_data->delta();
+        for (auto it = m_folds.begin(); it != m_folds.end(); ) {
+                auto const& f = it->second;
+                bool const owns_viewport = m_fold_viewport_active &&
+                                           f.header_row + 1 == m_fold_viewport_top_abs;
+                bool const completed_out = f.end_row >= 0 &&
+                                           (vte::grid::row_t)f.end_row < ring_start;
+                bool const abandoned_out = f.end_row < 0 && !owns_viewport &&
+                                           f.header_row < ring_start;
+                if (completed_out || abandoned_out) {
+                        m_pending_folds.erase(it->first);
+                        it = m_folds.erase(it);
+                        if (m_folds.size() <= k_fold_map_max / 2)
+                                break;
+                } else {
+                        ++it;
+                }
+        }
+        return m_folds.size() <= k_fold_map_max;
 }
 
 /* Handle OSC 777;tilix-fold-start;... */
@@ -477,6 +537,12 @@ Terminal::on_fold_start(std::string const& raw_params)
                 return;
         }
 
+        /* Bound m_folds before inserting a new entry; if the cap is reached and
+         * nothing is evictable, ignore the fold (output still displays normally,
+         * it just isn't foldable). */
+        if (!evict_stale_folds())
+                return;
+
         FoldSection section;
         section.id          = id;
         section.title       = title;
@@ -487,7 +553,7 @@ Terminal::on_fold_start(std::string const& raw_params)
         m_folds[id] = section;
 
         /* Activate fold viewport: folds always start expanded. */
-        fold_content_scrollback_clear();
+        fold_content_scrollback_clear("fold-start");
         m_fold_viewport_active = true;
         m_fold_viewport_top_abs = abs_row + 1;
         /* Do NOT push a fold-adjusted winsize here: the fold header may be
@@ -549,9 +615,20 @@ Terminal::on_fold_end(std::string const& raw_params)
 
         if (id.empty()) return;
         auto it = m_folds.find(id);
-        if (it == m_folds.end()) return;
+        if (it == m_folds.end()) {
+                /* Fold record lost (e.g. cleared by a rewrap resize, or evicted).
+                 * Still release the viewport so the PTY size override and the
+                 * DECSTBM offset don't get stuck past the fold's lifetime. */
+                deactivate_fold_viewport("fold-end-unknown-id");
+                return;
+        }
 
         auto& fold = it->second;
+
+        /* Capture viewport ownership before any pending-swap rewrites header_row:
+         * the fold that is ending now is the pre-swap one. */
+        bool const owns_viewport = m_fold_viewport_active &&
+                                   fold.header_row + 1 == m_fold_viewport_top_abs;
 
         /* Check if a pending start for this ID exists (deferred from fold-start
          * because the ID was in use). If so, archive the current fold to
@@ -588,37 +665,13 @@ Terminal::on_fold_end(std::string const& raw_params)
         fold.status  = parse_fold_status(status_str);
         fold.tags    = parse_fold_tags(tags_str);
 
-        /* Deactivate fold viewport and restore full PTY winsize. */
-        if (m_fold_viewport_active) {
-                fold_content_scrollback_clear();
-                m_fold_pty_size_override = false;
-                m_fold_viewport_active = false;
-                m_fold_pty_reported_rows = 0;  /* force next apply to send actual size */
-                apply_fold_pty_size();
-                /* Reset any DECSTBM offset that was applied while the viewport was active.
-                 * The shell will re-establish its scrolling region via DECSTBM if needed;
-                 * without this reset the offset coordinates linger and confine subsequent
-                 * command output to the now-hidden fold content rows. */
-                reset_scrolling_region();
-        }
+        /* Deactivate fold viewport and restore full PTY winsize — but only when
+         * this fold owns the viewport.  A nested or out-of-order fold-end for a
+         * different fold must not tear down the active fold's sandbox. */
+        if (owns_viewport)
+                deactivate_fold_viewport("fold-end");
 
-        /* Evict out-of-scrollback completed folds so m_folds doesn't grow without
-         * bound when the application uses unique IDs (common per-command pattern).
-         * "Out of scrollback" = end_row is before ring.delta() so the rows are gone. */
-        static constexpr size_t k_fold_map_max = 2048;
-        if (m_folds.size() > k_fold_map_max) {
-                auto const ring_start = (vte::grid::row_t)m_screen->row_data->delta();
-                for (auto it2 = m_folds.begin(); it2 != m_folds.end(); ) {
-                        auto const& f = it2->second;
-                        if (f.end_row >= 0 && (vte::grid::row_t)f.end_row < ring_start) {
-                                it2 = m_folds.erase(it2);
-                                if (m_folds.size() <= k_fold_map_max / 2)
-                                        break;
-                        } else {
-                                ++it2;
-                        }
-                }
-        }
+        evict_stale_folds();
 
         /* Always repaint: status color changes whether fold is expanded or collapsed. */
         invalidate_all();
@@ -712,32 +765,15 @@ Terminal::pixel_to_row(vte::view::coord_t y) const
 
         auto const scroll_floor = (vte::grid::row_t)m_screen->scroll_delta;
         /* Visual rows from scroll_floor (positive = below, negative = above). */
-        long target_vis = (long)((y + (m_screen->scroll_delta - scroll_floor) * m_cell_height) / m_cell_height);
+        long const target_vis = (long)((y + (m_screen->scroll_delta - scroll_floor) * m_cell_height) / m_cell_height);
 
-        if (target_vis >= 0) {
-                /* Walk forward from scroll_floor counting visible rows. */
-                auto r = scroll_floor;
-                long vis = 0;
-                auto limit = scroll_floor + (long)(m_row_count * 3) + 100;
-                while (vis < target_vis && r < limit) {
-                        if (!is_row_hidden(r)) ++vis;
-                        ++r;
-                }
-                /* Skip hidden rows the walk may have landed on (e.g. inside a collapsed sibling). */
-                while (r < limit && is_row_hidden(r))
-                        ++r;
-                return r;
-        } else {
-                /* Walk backward from scroll_floor counting visible rows. */
-                auto r = scroll_floor;
-                long vis = 0;
-                auto lower_bound = scroll_limit_lower();
-                while (vis > target_vis && r > lower_bound) {
-                        --r;
-                        if (!is_row_hidden(r)) --vis;
-                }
-                return r;
-        }
+        /* Convert scroll_floor to its visual offset from the scroll lower limit,
+         * add the target delta, and map back through vis_to_phys().  O(F log N)
+         * with no walk limit, so it stays correct for collapsed folds hiding
+         * arbitrarily many rows inside the viewport. */
+        auto const lower = (vte::grid::row_t)scroll_limit_lower();
+        long const floor_vis = (long)(scroll_floor - lower) - hidden_rows_before(scroll_floor);
+        return vis_to_phys(std::max(0L, floor_vis + target_vis));
 }
 
 /*
@@ -3413,6 +3449,12 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
                 }
                 if (adj_changed)
                         queue_adjustment_changed();
+                /* Fold viewport is fixed at fold_viewport_top_rel rows from the top;
+                 * branch 1 calls apply_fold_pty_size() as the header scrolls up, but
+                 * branch 3 (restricted region) never advances insert_delta so the header
+                 * never scrolls — send the corrected SIGWINCH here instead. */
+                if (m_fold_viewport_active && m_screen == &m_normal_screen)
+                        apply_fold_pty_size();
                 /* Repaint the affected lines. No need to extend, set_hard_wrapped() took care of
                  * invalidating the context lines if necessary. */
                 invalidate_rows(top, bottom);
@@ -3762,9 +3804,13 @@ Terminal::drop_scrollback()
 {
         /* Only for normal screen; alternate screen doesn't have a scrollback. */
         m_normal_screen.row_data->drop_scrollback(m_normal_screen.insert_delta);
-        /* ring.delta() just jumped to insert_delta; fold content scrollback virtual
-         * row positions are now stale — discard it. */
-        fold_content_scrollback_clear();
+        /* After drop_scrollback, ring.delta() == insert_delta.  fold_content_scrollback
+         * virtual positions are computed as ring.delta()-N..ring.delta()-1, so they
+         * shift consistently — content remains valid.  Preserve fold scrollback so the
+         * user can still scroll back through fold execution history even if the running
+         * app sends ED3 (e.g. claude CLI clears screen on startup). */
+        if (!m_fold_viewport_active)
+                fold_content_scrollback_clear("ED3-drop-scrollback");
 
         if (m_screen == &m_normal_screen) {
                 queue_adjustment_value_changed(m_normal_screen.insert_delta);
@@ -8791,18 +8837,38 @@ Terminal::screen_set_size(VteScreen *screen_,
 	old_top_lines = below_current_paragraph.row - screen_->insert_delta;
 
         /* Track fold viewport top through rewrap so the fold header survives a column resize.
-         * Only applies to normal screen — fold state is always normal-screen-relative. */
+         * Only applies to normal screen — fold state is always normal-screen-relative.
+         * Track the header row (top_abs - 1): it holds the header text so it has a stable
+         * text offset, whereas top_abs may equal ring->next() for an empty fold, and
+         * ring->rewrap() aborts the whole rewrap if a marker row is outside the ring.
+         * If the header already scrolled out of the ring, the viewport occupies the
+         * whole screen (top_rel clamps to 0) — re-anchor it at ring start after rewrap. */
+        bool fold_marker_tracked = false;
+        bool fold_marker_reanchor = false;
         if (do_rewrap && old_columns != m_column_count &&
             m_fold_viewport_active && screen_ == &m_normal_screen) {
-                fold_vp_marker.row = m_fold_viewport_top_abs;
-                fold_vp_marker.col = 0;
-                markers[6] = &fold_vp_marker;
+                auto const hdr = m_fold_viewport_top_abs - 1;
+                if (hdr >= long(ring->delta()) && hdr < long(ring->next())) {
+                        fold_vp_marker.row = hdr;
+                        fold_vp_marker.col = 0;
+                        /* Append at the first free slot: ring->rewrap() stops scanning
+                         * at the first NULL, so a fixed index would be skipped whenever
+                         * the selection markers above are absent. */
+                        unsigned n = 0;
+                        while (markers[n] != nullptr) n++;
+                        markers[n] = &fold_vp_marker;
+                        fold_marker_tracked = true;
+                } else {
+                        fold_marker_reanchor = true;
+                }
         }
 
 	if (do_rewrap && old_columns != m_column_count) {
 		ring->rewrap(m_column_count, markers);
-                if (markers[6] != nullptr)
-                        m_fold_viewport_top_abs = fold_vp_marker.row;
+                if (fold_marker_tracked)
+                        m_fold_viewport_top_abs = fold_vp_marker.row + 1;
+                else if (fold_marker_reanchor)
+                        m_fold_viewport_top_abs = ring->delta();
         }
 
 	if (long(ring->length()) > m_row_count) {
@@ -8933,19 +8999,16 @@ Terminal::set_size(long columns,
 		screen_set_size(&m_normal_screen, old_columns, old_rows, m_rewrap_on_resize);
                 /* ring::rewrap() renumbers all rows; fold scrollback content and per-fold
                  * row indices in m_folds are stale and must be discarded.
-                 * m_fold_viewport_top_abs was remapped through ring::rewrap() markers
-                 * in screen_set_size(); it is -1 if the header row was outside the ring. */
+                 * m_fold_viewport_top_abs itself was remapped (or re-anchored) through
+                 * the rewrap markers in screen_set_size(), so an active viewport stays
+                 * valid; its fold record is gone, so on_fold_end falls back to
+                 * deactivating the viewport by the unknown-id path. */
                 if (m_rewrap_on_resize && old_columns != m_column_count) {
-                        if (m_fold_viewport_active && m_fold_viewport_top_abs < 0) {
-                                /* Remap failed: fold header no longer in ring — deactivate. */
-                                m_fold_viewport_active = false;
-                                m_fold_pty_size_override = false;
-                                m_fold_pty_reported_rows = 0;
-                        }
-                        fold_content_scrollback_clear();
+                        fold_content_scrollback_clear("column-resize-rewrap");
                         m_folds.clear();
                         m_fold_history.clear();
                         m_pending_folds.clear();
+                        emit_tilix_folds_cleared();
                 }
 		/* Resize the alternate screen if it's the current one, but never rewrap it: bug 336238 comment 60 */
 		if (m_screen == &m_alternate_screen)
@@ -10388,7 +10451,11 @@ Terminal::draw_rows(VteScreen *screen_,
                                    column_width, row_height);
                 }
 
-                /* Draw fold header indicator if this row is a fold header (any state). */
+                /* Draw fold header indicator if this row is a fold header (any state).
+                 * Folds are normal-screen only; skip on alternate screen to avoid
+                 * false matches when alternate-screen row indices happen to equal a
+                 * normal-screen fold header_row. */
+                if (screen_ == &m_normal_screen)
                 {
                         FoldSection const* found = nullptr;
                         for (auto const& [id, f] : m_folds) {
@@ -11519,7 +11586,7 @@ Terminal::set_scrollback_lines(long lines)
          * easiest to clear now and let future scrolling rebuild it. */
         if (!m_fold_content_scrollback.empty()) {
                 if ((vte::grid::row_t)m_fold_content_scrollback.size() > m_scrollback_lines)
-                        fold_content_scrollback_clear();
+                        fold_content_scrollback_clear("scrollback-lines-reduced");
         }
 
         /* The main screen gets the full scrollback buffer. */
@@ -11732,10 +11799,11 @@ Terminal::reset(bool clear_tabstops,
                 m_fold_viewport_active = false;
                 m_fold_pty_size_override = false;
                 m_fold_pty_reported_rows = 0;
-                fold_content_scrollback_clear();
+                fold_content_scrollback_clear("hard-reset");
                 m_folds.clear();
                 m_fold_history.clear();
                 m_pending_folds.clear();
+                emit_tilix_folds_cleared();
 	}
         /* DECSCUSR cursor style */
         set_cursor_style(CursorStyle::eTERMINAL_DEFAULT);

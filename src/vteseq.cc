@@ -116,6 +116,13 @@ Terminal::emit_tilix_fold_end(std::string const& params)
         g_signal_emit(m_terminal, signals[SIGNAL_TILIX_FOLD_END], 0, params.c_str());
 }
 
+void
+Terminal::emit_tilix_folds_cleared()
+{
+        _vte_debug_print(vte::debug::category::SIGNALS, "Emitting `tilix-folds-cleared'");
+        g_signal_emit(m_terminal, signals[SIGNAL_TILIX_FOLDS_CLEARED], 0);
+}
+
 /* Emit a "resize-window" signal.  (Grid size.) */
 void
 Terminal::emit_resize_window(guint columns,
