@@ -484,6 +484,9 @@ public:
                 bool collapsed{false};
                 FoldStatus status{FoldStatus::none}; /* set at fold-end; none = unset */
         };
+        /* Sentinel header_row for folds whose header left the ring before a
+         * rewrap: they can't be remapped and are erased right after. */
+        static constexpr vte::grid::row_t k_fold_dropped = -2;
         std::unordered_map<std::string, FoldSection> m_folds;
         /* When fold-start arrives for an ID that's already folded, we defer the
          * overwrite until fold-end so the old fold's hidden rows stay hidden.
@@ -515,6 +518,7 @@ public:
         void on_fold_end(std::string const& params);
         void deactivate_fold_viewport(char const* reason);
         bool evict_stale_folds();
+        FoldSection* fold_at_toggle_area(double x, double y);
         void emit_tilix_fold_start(std::string const& params);
         void emit_tilix_fold_end(std::string const& params);
         void emit_tilix_folds_cleared();

@@ -710,7 +710,11 @@ Terminal::on_fold_end(std::string const& raw_params)
          * moved backward, insert_delta only advances on actual output. */
         auto const cursor_row = m_screen->cursor.row;
         auto const scrolled   = m_screen->insert_delta - fold.start_insert_delta;
-        auto const end_row    = std::max(cursor_row, fold.header_row + scrolled);
+        /* Clamp to the ring: a rewrap resize between fold-start and fold-end
+         * renumbers insert_delta, which can make `scrolled` unreliable even
+         * though start_insert_delta is rebaselined in set_size(). */
+        auto const end_row    = std::min(std::max(cursor_row, fold.header_row + scrolled),
+                                         (vte::grid::row_t)m_screen->row_data->next());
 
         fold.end_row = end_row;
         fold.summary = summary;
@@ -774,6 +778,33 @@ Terminal::set_fold_state(std::string const& id, vte::grid::row_t header_row, boo
                         return;
                 }
         }
+}
+
+/* Hit-test the fold toggle area: the first 3 columns (level digit plus
+ * up-to-2-cell symbol) of a toggleable fold header row.  Coordinates are
+ * widget-relative; padding/border is subtracted here.  Toggleable means
+ * finished with at least one hideable content row — same rule as the
+ * hover cursor in apply_mouse_cursor().  Returns nullptr when missed. */
+Terminal::FoldSection*
+Terminal::fold_at_toggle_area(double x, double y)
+{
+        if (m_folds.empty() && m_fold_history.empty())
+                return nullptr;
+        auto const vx = x - m_border.left;
+        if (vx < 0 || vx >= 3 * m_cell_width)
+                return nullptr;
+        auto const row = pixel_to_row((vte::view::coord_t)(y - m_border.top));
+        auto const toggleable = [row](FoldSection const& f) {
+                return f.header_row == row &&
+                       f.end_row >= 0 && f.end_row > f.header_row + 1;
+        };
+        for (auto& [id, f] : m_folds)
+                if (toggleable(f))
+                        return &f;
+        for (auto& f : m_fold_history)
+                if (toggleable(f))
+                        return &f;
+        return nullptr;
 }
 
 /* Compute the header background color for a fold based on its lifecycle state
@@ -8910,39 +8941,115 @@ Terminal::screen_set_size(VteScreen *screen_,
 
 	old_top_lines = below_current_paragraph.row - screen_->insert_delta;
 
-        /* Track fold viewport top through rewrap so the fold header survives a column resize.
+        /* Remap fold state through rewrap so folds survive a column resize.
          * Only applies to normal screen — fold state is always normal-screen-relative.
-         * Track the header row (top_abs - 1): it holds the header text so it has a stable
-         * text offset, whereas top_abs may equal ring->next() for an empty fold, and
-         * ring->rewrap() aborts the whole rewrap if a marker row is outside the ring.
-         * If the header already scrolled out of the ring, the viewport occupies the
-         * whole screen (top_rel clamps to 0) — re-anchor it at ring start after rewrap. */
-        bool fold_marker_tracked = false;
-        bool fold_marker_reanchor = false;
-        if (do_rewrap && old_columns != m_column_count &&
-            m_fold_viewport_active && screen_ == &m_normal_screen) {
-                auto const hdr = m_fold_viewport_top_abs - 1;
-                if (hdr >= long(ring->delta()) && hdr < long(ring->next())) {
-                        fold_vp_marker.row = hdr;
-                        fold_vp_marker.col = 0;
-                        /* Append at the first free slot: ring->rewrap() stops scanning
-                         * at the first NULL, so a fixed index would be skipped whenever
-                         * the selection markers above are absent. */
-                        unsigned n = 0;
-                        while (markers[n] != nullptr) n++;
-                        markers[n] = &fold_vp_marker;
-                        fold_marker_tracked = true;
-                } else {
-                        fold_marker_reanchor = true;
+         *
+         * For each fold (active, pending and history) register its header row and,
+         * when set, its end row as rewrap markers; ditto for the viewport top and
+         * stacked nested-parent tops (tracked via their header, top_abs - 1, since
+         * top_abs may equal ring->next() for an empty fold and ring->rewrap()
+         * aborts the whole rewrap if any marker row is outside the ring).
+         * Rows that already left the ring can't be remapped: such folds are
+         * flagged with k_fold_dropped and erased by the caller (set_size());
+         * an out-of-ring viewport top occupies the whole screen anyway
+         * (top_rel clamps to 0) and is re-anchored at ring start. */
+        bool const rewrap_now = do_rewrap && old_columns != m_column_count;
+        std::vector<VteVisualPosition> fold_pos;
+        std::vector<vte::grid::row_t*> fold_refs;  /* parallel: write-back target */
+        std::vector<uint8_t> fold_add_one;         /* parallel: write back row + 1 */
+        bool fold_vp_tracked = false;
+        bool fold_vp_reanchor = false;
+
+        if (rewrap_now && screen_ == &m_normal_screen) {
+                auto const r_delta = (vte::grid::row_t)ring->delta();
+                auto const r_next  = (vte::grid::row_t)ring->next();
+                auto const in_ring = [r_delta, r_next](vte::grid::row_t r) {
+                        return r >= r_delta && r < r_next;
+                };
+
+                /* Reserve exactly: marker pointers into fold_pos must stay stable. */
+                size_t cnt = m_fold_viewport_stack.size() + 1;
+                auto const count_fold = [&](FoldSection const& f) {
+                        if (in_ring(f.header_row))
+                                cnt += 1 + (f.end_row >= 0 ? 1 : 0);
+                };
+                for (auto const& [id, f] : m_folds) count_fold(f);
+                for (auto const& f : m_fold_history) count_fold(f);
+                for (auto const& [id, f] : m_pending_folds) count_fold(f);
+                fold_pos.reserve(cnt);
+                fold_refs.reserve(cnt);
+                fold_add_one.reserve(cnt);
+
+                auto const add_fold = [&](FoldSection& f) {
+                        if (!in_ring(f.header_row)) {
+                                f.header_row = k_fold_dropped;
+                                return;
+                        }
+                        fold_pos.push_back(VteVisualPosition{f.header_row, 0});
+                        fold_refs.push_back(&f.header_row);
+                        fold_add_one.push_back(0);
+                        if (f.end_row >= 0) {
+                                /* end_row is exclusive: marking it directly remaps the first
+                                 * row after the content, which is exactly what we want.  In
+                                 * the degenerate case end_row >= ring->next(), mark the last
+                                 * ring row and re-add the +1 after remapping. */
+                                auto er = f.end_row;
+                                uint8_t add_one = 0;
+                                if (er >= r_next) { er = r_next - 1; add_one = 1; }
+                                fold_pos.push_back(VteVisualPosition{er, 0});
+                                fold_refs.push_back(&f.end_row);
+                                fold_add_one.push_back(add_one);
+                        }
+                };
+                for (auto& [id, f] : m_folds) add_fold(f);
+                for (auto& f : m_fold_history) add_fold(f);
+                for (auto& [id, f] : m_pending_folds) add_fold(f);
+
+                /* Stacked nested-parent viewport tops: track via header (top - 1),
+                 * write back +1.  Out-of-ring parents re-anchor at ring start. */
+                for (auto& top : m_fold_viewport_stack) {
+                        if (in_ring(top - 1)) {
+                                fold_pos.push_back(VteVisualPosition{top - 1, 0});
+                                fold_refs.push_back(&top);
+                                fold_add_one.push_back(1);
+                        } else {
+                                top = r_delta;
+                        }
+                }
+
+                if (m_fold_viewport_active) {
+                        auto const hdr = m_fold_viewport_top_abs - 1;
+                        if (in_ring(hdr)) {
+                                fold_vp_marker.row = hdr;
+                                fold_vp_marker.col = 0;
+                                fold_vp_tracked = true;
+                        } else {
+                                fold_vp_reanchor = true;
+                        }
                 }
         }
 
-	if (do_rewrap && old_columns != m_column_count) {
-		ring->rewrap(m_column_count, markers);
-                if (fold_marker_tracked)
+	if (rewrap_now) {
+                /* Combine the fixed markers and the fold markers into one
+                 * NULL-terminated list (ring->rewrap() stops at the first NULL). */
+                std::vector<VteVisualPosition*> marker_vec;
+                marker_vec.reserve(8 + fold_pos.size());
+                for (unsigned i = 0; markers[i] != nullptr; i++)
+                        marker_vec.push_back(markers[i]);
+                if (fold_vp_tracked)
+                        marker_vec.push_back(&fold_vp_marker);
+                for (auto& p : fold_pos)
+                        marker_vec.push_back(&p);
+                marker_vec.push_back(nullptr);
+
+		ring->rewrap(m_column_count, marker_vec.data());
+
+                if (fold_vp_tracked)
                         m_fold_viewport_top_abs = fold_vp_marker.row + 1;
-                else if (fold_marker_reanchor)
+                else if (fold_vp_reanchor)
                         m_fold_viewport_top_abs = ring->delta();
+                for (size_t i = 0; i < fold_refs.size(); i++)
+                        *fold_refs[i] = fold_pos[i].row + (fold_add_one[i] ? 1 : 0);
         }
 
 	if (long(ring->length()) > m_row_count) {
@@ -9071,20 +9178,40 @@ Terminal::set_size(long columns,
 
 		/* Resize the normal screen and (if rewrapping is enabled) rewrap it even if the alternate screen is visible: bug 415277 */
 		screen_set_size(&m_normal_screen, old_columns, old_rows, m_rewrap_on_resize);
-                /* ring::rewrap() renumbers all rows; fold scrollback content and per-fold
-                 * row indices in m_folds are stale and must be discarded.
-                 * m_fold_viewport_top_abs itself was remapped (or re-anchored) through
-                 * the rewrap markers in screen_set_size(), so an active viewport stays
-                 * valid; its fold record is gone, so on_fold_end falls back to
-                 * deactivating the viewport by the unknown-id path. */
+                /* Fold rows (and the viewport top/stack) were remapped through the
+                 * rewrap markers in screen_set_size(); folds survive the resize.
+                 * Erase only the folds whose header had already left the ring
+                 * (flagged k_fold_dropped — they couldn't be remapped), and drop the
+                 * fold-content scrollback, whose snapshot rows have the old width.
+                 * Still notify the D layer: its mirrored row numbers are stale; the
+                 * mirror is best-effort and VTE is the source of truth for fold
+                 * rendering, scrolling and toggling. */
                 if (m_rewrap_on_resize && old_columns != m_column_count) {
+                        for (auto it = m_folds.begin(); it != m_folds.end(); ) {
+                                if (it->second.header_row == k_fold_dropped) {
+                                        m_pending_folds.erase(it->first);
+                                        it = m_folds.erase(it);
+                                } else {
+                                        ++it;
+                                }
+                        }
+                        m_fold_history.erase(
+                                std::remove_if(m_fold_history.begin(), m_fold_history.end(),
+                                               [](FoldSection const& f) { return f.header_row == k_fold_dropped; }),
+                                m_fold_history.end());
+                        for (auto it = m_pending_folds.begin(); it != m_pending_folds.end(); ) {
+                                if (it->second.header_row == k_fold_dropped)
+                                        it = m_pending_folds.erase(it);
+                                else
+                                        ++it;
+                        }
+                        /* Rebaseline open folds: insert_delta was renumbered, so the
+                         * old start_insert_delta no longer measures scrolled rows.
+                         * After this, fold-end's end_row falls back to cursor_row. */
+                        for (auto& [id, f] : m_folds)
+                                if (f.end_row < 0)
+                                        f.start_insert_delta = m_normal_screen.insert_delta;
                         fold_content_scrollback_clear("column-resize-rewrap");
-                        m_folds.clear();
-                        m_fold_history.clear();
-                        m_pending_folds.clear();
-                        /* Stacked parent viewport tops weren't tracked through rewrap
-                         * markers — they're stale row numbers now. */
-                        m_fold_viewport_stack.clear();
                         fold_cache_invalidate();
                         emit_tilix_folds_cleared();
                 }

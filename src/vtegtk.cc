@@ -9123,21 +9123,46 @@ vte_terminal_tilix_fold_header_at(VteTerminal* terminal,
 try
 {
         g_return_val_if_fail(VTE_IS_TERMINAL(terminal), -1);
-        auto* impl = IMPL(terminal);
-        auto const vx = x - impl->m_border.left;
-        if (vx < 0 || vx >= 3 * impl->m_cell_width)
-                return -1;
-        auto const row = impl->pixel_to_row((vte::view::coord_t)(y - impl->m_border.top));
-        auto const toggleable = [](auto const& f) {
-                return f.end_row >= 0 && f.end_row > f.header_row + 1;
-        };
-        for (auto const& [id, f] : impl->m_folds)
-                if (f.header_row == row && toggleable(f))
-                        return (long)row;
-        for (auto const& f : impl->m_fold_history)
-                if (f.header_row == row && toggleable(f))
-                        return (long)row;
+        auto const* f = IMPL(terminal)->fold_at_toggle_area(x, y);
+        return f ? (long)f->header_row : -1;
+}
+catch (...)
+{
+        vte::log_exception();
         return -1;
+}
+
+/**
+ * vte_terminal_tilix_toggle_fold_at:
+ * @terminal: a #VteTerminal
+ * @x: pixel X coordinate relative to the widget
+ * @y: pixel Y coordinate relative to the widget
+ *
+ * Hit-tests the fold toggle area like vte_terminal_tilix_fold_header_at()
+ * and, on a hit, toggles the fold collapsed/expanded.  VTE's fold records
+ * are the source of truth (they survive rewrap resizes that drop the
+ * caller's mirror), so callers should use this instead of toggling by id.
+ *
+ * Returns: the absolute header row of the toggled fold, or -1 if no
+ *   toggleable fold header is at that position.
+ */
+extern "C" __attribute__((__visibility__("default")))
+long
+vte_terminal_tilix_toggle_fold_at(VteTerminal* terminal,
+                                  double x,
+                                  double y) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), -1);
+        auto* impl = IMPL(terminal);
+        auto* f = impl->fold_at_toggle_area(x, y);
+        if (!f)
+                return -1;
+        f->collapsed = !f->collapsed;
+        impl->fold_cache_invalidate();
+        impl->invalidate_all();
+        impl->queue_adjustment_changed();
+        return (long)f->header_row;
 }
 catch (...)
 {
