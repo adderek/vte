@@ -498,6 +498,19 @@ public:
         long hidden_rows_before(vte::grid::row_t row) const noexcept;
         vte::grid::row_t vis_to_phys(long visual_offset) const noexcept;
 
+        /* Cache of merged hidden-row intervals [start, end) from collapsed folds,
+         * sorted by start, plus prefix sums of interval lengths.  Makes
+         * is_row_hidden / hidden_rows_in_range O(log F) instead of O(F); they run
+         * per row per frame and inside binary searches.  Rebuilt lazily after any
+         * fold mutation (fold_cache_invalidate()). */
+        mutable std::vector<std::pair<vte::grid::row_t, vte::grid::row_t>> m_hidden_intervals;
+        mutable std::vector<long> m_hidden_prefix;
+        mutable bool m_fold_cache_valid{false};
+        mutable vte::grid::row_t m_fold_cache_ring_next{0};
+        inline void fold_cache_invalidate() const noexcept { m_fold_cache_valid = false; }
+        void fold_cache_ensure() const noexcept;
+        long hidden_rows_before_cached(vte::grid::row_t row) const noexcept;
+
         void on_fold_start(std::string const& params);
         void on_fold_end(std::string const& params);
         void deactivate_fold_viewport(char const* reason);
@@ -521,6 +534,10 @@ public:
         bool m_fold_pty_size_override{false};
         /* Last row count reported to PTY; avoids redundant SIGWINCH. */
         long m_fold_pty_reported_rows{0};
+        /* Parent viewport tops for nested folds: when a fold starts while a
+         * viewport is active, the outer top_abs is pushed here; the inner
+         * fold-end pops and restores it instead of dropping the sandbox. */
+        std::vector<vte::grid::row_t> m_fold_viewport_stack;
 
         /* Screen-relative row of fold content start (clipped to [0, m_row_count-1]). */
         inline long fold_viewport_top_rel() const noexcept

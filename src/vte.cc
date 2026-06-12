@@ -262,47 +262,87 @@ Terminal::scroll_delta_pixel() const
         return round(m_screen->scroll_delta * m_cell_height);
 }
 
-/* Count hidden (folded) rows in the half-open range [from, to).
- * Overlapping collapsed folds (e.g. a parent fold and nested child folds)
- * must be merged before counting so each row is counted at most once.
- * pixel_to_row uses is_row_hidden() per-row (implicitly deduplicates);
- * this function must agree with that walk or row_to_pixel / pixel_to_row
- * become inverses only for non-overlapping fold configurations. */
+/* Rebuild the hidden-interval cache: merged, sorted [start, end) intervals of
+ * rows hidden by collapsed folds, plus prefix sums of interval lengths.
+ *
+ * Folds whose end_row lies beyond the current ring content are excluded — such
+ * folds reference rows from a previous ring generation (after ring reset or
+ * shrink) and must not hide newly-written rows that share the same numbers.
+ * ring->next() only grows between fold mutations (every shrink path also clears
+ * or mutates folds, which invalidates the cache); the m_fold_cache_ring_next
+ * check below catches a shrink regardless. */
+void
+Terminal::fold_cache_ensure() const noexcept
+{
+        auto const ring_next = (vte::grid::row_t)m_normal_screen.row_data->next();
+        if (m_fold_cache_valid && ring_next >= m_fold_cache_ring_next)
+                return;
+        try {
+                m_fold_cache_ring_next = ring_next;
+                m_hidden_intervals.clear();
+                m_hidden_prefix.clear();
+                auto add_iv = [&](FoldSection const& f) {
+                        if (!f.collapsed || f.end_row < 0) return;
+                        if ((vte::grid::row_t)f.end_row > ring_next) return; /* stale fold */
+                        if (f.end_row > f.header_row + 1)
+                                m_hidden_intervals.emplace_back(f.header_row + 1, f.end_row);
+                };
+                for (auto const& [id, fold] : m_folds) add_iv(fold);
+                for (auto const& fold : m_fold_history) add_iv(fold);
+                if (!m_hidden_intervals.empty()) {
+                        std::sort(m_hidden_intervals.begin(), m_hidden_intervals.end());
+                        /* Merge overlapping intervals in place (a parent fold and nested
+                         * child folds may overlap; each row must count exactly once). */
+                        size_t out = 0;
+                        for (size_t i = 1; i < m_hidden_intervals.size(); ++i) {
+                                if (m_hidden_intervals[i].first <= m_hidden_intervals[out].second)
+                                        m_hidden_intervals[out].second = std::max(m_hidden_intervals[out].second,
+                                                                                  m_hidden_intervals[i].second);
+                                else
+                                        m_hidden_intervals[++out] = m_hidden_intervals[i];
+                        }
+                        m_hidden_intervals.resize(out + 1);
+                }
+                m_hidden_prefix.resize(m_hidden_intervals.size() + 1);
+                m_hidden_prefix[0] = 0;
+                for (size_t i = 0; i < m_hidden_intervals.size(); ++i)
+                        m_hidden_prefix[i + 1] = m_hidden_prefix[i] +
+                                (m_hidden_intervals[i].second - m_hidden_intervals[i].first);
+                m_fold_cache_valid = true;
+        } catch (...) {
+                /* OOM building the cache: degrade to "nothing hidden" this round
+                 * and retry on the next query. */
+                m_hidden_intervals.clear();
+                m_hidden_prefix.clear();
+                m_hidden_prefix.push_back(0);
+                m_fold_cache_valid = false;
+        }
+}
+
+/* Hidden rows strictly below `row`, i.e. in (-inf, row), from the cache.
+ * Caller must have run fold_cache_ensure(). */
+long
+Terminal::hidden_rows_before_cached(vte::grid::row_t row) const noexcept
+{
+        /* First interval with start > row. */
+        auto it = std::upper_bound(m_hidden_intervals.begin(), m_hidden_intervals.end(), row,
+                                   [](vte::grid::row_t r, auto const& iv) { return r < iv.first; });
+        auto const idx = (size_t)(it - m_hidden_intervals.begin());
+        long count = m_hidden_prefix[idx];
+        /* The previous interval may extend past row; don't count the overshoot. */
+        if (idx > 0 && m_hidden_intervals[idx - 1].second > row)
+                count -= (long)(m_hidden_intervals[idx - 1].second - row);
+        return count;
+}
+
+/* Count hidden (folded) rows in the half-open range [from, to). */
 long
 Terminal::hidden_rows_in_range(vte::grid::row_t from, vte::grid::row_t to) const noexcept
 {
         if ((m_folds.empty() && m_fold_history.empty()) || from >= to) return 0;
         if (m_screen != &m_normal_screen) return 0;
-
-        /* Collect clipped hidden intervals. */
-        std::vector<std::pair<vte::grid::row_t, vte::grid::row_t>> ivs;
-        auto const ring_next = (vte::grid::row_t)m_screen->row_data->next();
-        auto add_iv = [&](FoldSection const& f) {
-                if (!f.collapsed || f.end_row < 0) return;
-                if ((vte::grid::row_t)f.end_row > ring_next) return; /* stale fold */
-                auto h_start = std::max(f.header_row + 1, from);
-                auto h_end   = std::min(f.end_row, to);
-                if (h_start < h_end)
-                        ivs.emplace_back(h_start, h_end);
-        };
-        for (auto const& [id, fold] : m_folds) add_iv(fold);
-        for (auto const& fold : m_fold_history) add_iv(fold);
-        if (ivs.empty()) return 0;
-
-        /* Merge overlapping intervals, then sum lengths. */
-        std::sort(ivs.begin(), ivs.end());
-        long hidden = 0;
-        auto cur = ivs[0];
-        for (size_t i = 1; i < ivs.size(); ++i) {
-                if (ivs[i].first <= cur.second)
-                        cur.second = std::max(cur.second, ivs[i].second);
-                else {
-                        hidden += cur.second - cur.first;
-                        cur = ivs[i];
-                }
-        }
-        hidden += cur.second - cur.first;
-        return hidden;
+        fold_cache_ensure();
+        return hidden_rows_before_cached(to) - hidden_rows_before_cached(from);
 }
 
 /* Count hidden rows from ring start up to (but not including) row. */
@@ -319,20 +359,11 @@ Terminal::is_row_hidden(vte::grid::row_t row) const noexcept
         if (m_folds.empty() && m_fold_history.empty()) return false;
         /* Folds are a normal-screen concept; never hide rows on the alternate screen. */
         if (m_screen != &m_normal_screen) return false;
-        /* Skip folds whose end_row lies beyond the current ring content — such folds
-         * reference rows from a previous ring generation (after ring reset or shrink)
-         * and must not hide newly-written rows that happen to share the same numbers. */
-        auto const ring_next = (vte::grid::row_t)m_screen->row_data->next();
-        auto check_fold = [row, ring_next](FoldSection const& f) {
-                return f.collapsed && f.end_row >= 0 &&
-                       (vte::grid::row_t)f.end_row <= ring_next &&
-                       row > f.header_row && row < f.end_row;
-        };
-        for (auto const& [id, fold] : m_folds)
-                if (check_fold(fold)) return true;
-        for (auto const& fold : m_fold_history)
-                if (check_fold(fold)) return true;
-        return false;
+        fold_cache_ensure();
+        /* Row is hidden iff it falls inside the interval preceding upper_bound. */
+        auto it = std::upper_bound(m_hidden_intervals.begin(), m_hidden_intervals.end(), row,
+                                   [](vte::grid::row_t r, auto const& iv) { return r < iv.first; });
+        return it != m_hidden_intervals.begin() && (it - 1)->second > row;
 }
 
 /*
@@ -394,6 +425,7 @@ Terminal::apply_fold_pty_size() noexcept
                         m_fold_viewport_active = false;
                         m_fold_pty_size_override = false;
                         m_fold_pty_reported_rows = 0;
+                        m_fold_viewport_stack.clear();
                         fold_content_scrollback_clear("fold-header-beyond-ring");
                         reset_scrolling_region();
                         /* Fall through to send full-screen PTY size. */
@@ -449,6 +481,7 @@ Terminal::deactivate_fold_viewport(char const* reason)
 {
         if (!m_fold_viewport_active)
                 return;
+        m_fold_viewport_stack.clear();
         fold_content_scrollback_clear(reason);
         m_fold_pty_size_override = false;
         m_fold_viewport_active = false;
@@ -476,8 +509,13 @@ Terminal::evict_stale_folds()
         auto const ring_start = (vte::grid::row_t)m_normal_screen.row_data->delta();
         for (auto it = m_folds.begin(); it != m_folds.end(); ) {
                 auto const& f = it->second;
+                /* Never evict the viewport owner or a stacked nested parent:
+                 * their fold-end must still find the record. */
                 bool const owns_viewport = m_fold_viewport_active &&
-                                           f.header_row + 1 == m_fold_viewport_top_abs;
+                                           (f.header_row + 1 == m_fold_viewport_top_abs ||
+                                            std::find(m_fold_viewport_stack.begin(),
+                                                      m_fold_viewport_stack.end(),
+                                                      f.header_row + 1) != m_fold_viewport_stack.end());
                 bool const completed_out = f.end_row >= 0 &&
                                            (vte::grid::row_t)f.end_row < ring_start;
                 bool const abandoned_out = f.end_row < 0 && !owns_viewport &&
@@ -491,6 +529,7 @@ Terminal::evict_stale_folds()
                         ++it;
                 }
         }
+        fold_cache_invalidate();
         return m_folds.size() <= k_fold_map_max;
 }
 
@@ -551,6 +590,19 @@ Terminal::on_fold_start(std::string const& raw_params)
         section.start_insert_delta = m_screen->insert_delta;
         section.end_row     = -1;
         m_folds[id] = section;
+        fold_cache_invalidate();
+
+        /* Nested fold: remember the parent viewport top so this fold's end can
+         * restore the outer sandbox instead of dropping it.  Cap the stack so a
+         * hostile stream of unmatched fold-starts can't grow it without bound;
+         * at the cap the oldest (outermost) parent is forgotten — degrades to
+         * the previous no-nesting behaviour. */
+        if (m_fold_viewport_active) {
+                static constexpr size_t k_fold_stack_max = 64;
+                if (m_fold_viewport_stack.size() >= k_fold_stack_max)
+                        m_fold_viewport_stack.erase(m_fold_viewport_stack.begin());
+                m_fold_viewport_stack.push_back(m_fold_viewport_top_abs);
+        }
 
         /* Activate fold viewport: folds always start expanded. */
         fold_content_scrollback_clear("fold-start");
@@ -664,12 +716,26 @@ Terminal::on_fold_end(std::string const& raw_params)
         fold.summary = summary;
         fold.status  = parse_fold_status(status_str);
         fold.tags    = parse_fold_tags(tags_str);
+        fold_cache_invalidate();
 
-        /* Deactivate fold viewport and restore full PTY winsize — but only when
-         * this fold owns the viewport.  A nested or out-of-order fold-end for a
-         * different fold must not tear down the active fold's sandbox. */
-        if (owns_viewport)
-                deactivate_fold_viewport("fold-end");
+        /* Release the viewport — but only when this fold owns it.  A nested or
+         * out-of-order fold-end for a different fold must not tear down the
+         * active fold's sandbox.  If a parent viewport is stacked, restore it;
+         * otherwise deactivate and return the full PTY winsize. */
+        if (owns_viewport) {
+                if (!m_fold_viewport_stack.empty()) {
+                        /* The parent's DECSTBM offsets can't be restored faithfully;
+                         * reset the region and let the parent app re-establish it. */
+                        fold_content_scrollback_clear("fold-end-nested");
+                        m_fold_viewport_top_abs = m_fold_viewport_stack.back();
+                        m_fold_viewport_stack.pop_back();
+                        m_fold_pty_reported_rows = 0;  /* force resend for parent height */
+                        apply_fold_pty_size();
+                        reset_scrolling_region();
+                } else {
+                        deactivate_fold_viewport("fold-end");
+                }
+        }
 
         evict_stale_folds();
 
@@ -691,6 +757,7 @@ Terminal::set_fold_state(std::string const& id, vte::grid::row_t header_row, boo
                 if (fid == id && fold.header_row == header_row) {
                         if (fold.collapsed == collapsed) return;
                         fold.collapsed = collapsed;
+                        fold_cache_invalidate();
                         invalidate_all();
                         queue_adjustment_changed();
                         return;
@@ -701,6 +768,7 @@ Terminal::set_fold_state(std::string const& id, vte::grid::row_t header_row, boo
                 if (fold.id == id && fold.header_row == header_row) {
                         if (fold.collapsed == collapsed) return;
                         fold.collapsed = collapsed;
+                        fold_cache_invalidate();
                         invalidate_all();
                         queue_adjustment_changed();
                         return;
@@ -2743,13 +2811,19 @@ Terminal::apply_mouse_cursor()
                 } else if ((!m_folds.empty() || !m_fold_history.empty()) &&
                            m_mouse_last_position.x >= 0 &&
                            m_mouse_last_position.x < 3 * m_cell_width) {
-                        /* Over fold-toggle area (first 3 columns: level digit + up-to-2-wide symbol): show hand cursor if on a header row. */
+                        /* Over fold-toggle area (first 3 columns: level digit + up-to-2-wide symbol):
+                         * show hand cursor only on toggleable headers (finished, with hideable
+                         * content) — same condition as vte_terminal_tilix_fold_header_at(). */
                         auto abs_row = pixel_to_row(m_mouse_last_position.y);
+                        auto const toggleable = [abs_row](FoldSection const& f) {
+                                return f.header_row == abs_row &&
+                                       f.end_row >= 0 && f.end_row > f.header_row + 1;
+                        };
                         bool on_header = false;
                         for (auto const& [id, fold] : m_folds)
-                                if (fold.end_row >= 0 && fold.header_row == abs_row) { on_header = true; break; }
+                                if (toggleable(fold)) { on_header = true; break; }
                         if (!on_header) for (auto const& fold : m_fold_history)
-                                if (fold.end_row >= 0 && fold.header_row == abs_row) { on_header = true; break; }
+                                if (toggleable(fold)) { on_header = true; break; }
                         m_real_widget->set_cursor(on_header
                                 ? vte::platform::Widget::CursorType::eHyperlink
                                 : vte::platform::Widget::CursorType::eDefault);
@@ -9008,6 +9082,10 @@ Terminal::set_size(long columns,
                         m_folds.clear();
                         m_fold_history.clear();
                         m_pending_folds.clear();
+                        /* Stacked parent viewport tops weren't tracked through rewrap
+                         * markers — they're stale row numbers now. */
+                        m_fold_viewport_stack.clear();
+                        fold_cache_invalidate();
                         emit_tilix_folds_cleared();
                 }
 		/* Resize the alternate screen if it's the current one, but never rewrap it: bug 336238 comment 60 */
@@ -11799,10 +11877,12 @@ Terminal::reset(bool clear_tabstops,
                 m_fold_viewport_active = false;
                 m_fold_pty_size_override = false;
                 m_fold_pty_reported_rows = 0;
+                m_fold_viewport_stack.clear();
                 fold_content_scrollback_clear("hard-reset");
                 m_folds.clear();
                 m_fold_history.clear();
                 m_pending_folds.clear();
+                fold_cache_invalidate();
                 emit_tilix_folds_cleared();
 	}
         /* DECSCUSR cursor style */

@@ -9103,6 +9103,49 @@ catch (...)
 }
 
 /**
+ * vte_terminal_tilix_fold_header_at:
+ * @terminal: a #VteTerminal
+ * @x: pixel X coordinate relative to the widget
+ * @y: pixel Y coordinate relative to the widget
+ *
+ * Hit-tests the fold toggle area: the first 3 columns (level digit plus
+ * up-to-2-cell symbol) of a fold header row.  Both coordinates are
+ * widget-relative; padding/border is accounted for internally.
+ *
+ * Returns: the absolute header row of a toggleable fold (finished, with at
+ *   least one hideable content row) at that position, or -1.
+ */
+extern "C" __attribute__((__visibility__("default")))
+long
+vte_terminal_tilix_fold_header_at(VteTerminal* terminal,
+                                  double x,
+                                  double y) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), -1);
+        auto* impl = IMPL(terminal);
+        auto const vx = x - impl->m_border.left;
+        if (vx < 0 || vx >= 3 * impl->m_cell_width)
+                return -1;
+        auto const row = impl->pixel_to_row((vte::view::coord_t)(y - impl->m_border.top));
+        auto const toggleable = [](auto const& f) {
+                return f.end_row >= 0 && f.end_row > f.header_row + 1;
+        };
+        for (auto const& [id, f] : impl->m_folds)
+                if (f.header_row == row && toggleable(f))
+                        return (long)row;
+        for (auto const& f : impl->m_fold_history)
+                if (f.header_row == row && toggleable(f))
+                        return (long)row;
+        return -1;
+}
+catch (...)
+{
+        vte::log_exception();
+        return -1;
+}
+
+/**
  * vte_terminal_tilix_get_fold_debug_info:
  * @terminal: a #VteTerminal
  *
