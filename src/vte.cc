@@ -4184,13 +4184,41 @@ Terminal::insert_char(gunichar c,
 			goto not_inserted;
 
 		/* Combine the new character on top of the cell string */
+		gunichar const combining_c = c;
 		c = _vte_unistr_append_unichar (cell->c, c);
 
 		/* And set it */
 		columns = cell->attr.columns();
+		auto const base_col = col;
 		for (i = 0; i < columns; i++) {
 			cell = _vte_row_data_get_writable (row, col++);
 			cell->c = c;
+		}
+
+		/* Emoji variation selector (U+FE0F) turns a default text-presentation
+		 * base (e.g. U+25B6 ▶, U+2764 ❤) into a colour emoji. fontconfig then
+		 * substitutes a 2-cell-wide colour glyph, but the base was allocated
+		 * only 1 cell, so the glyph overflows the next cell. Promote the cell
+		 * to width 2 to match, reusing the normal wide-cell render path.
+		 * Only when there is room and the cursor is sitting right after the
+		 * base (the ordinary append case); at the right edge or after a cursor
+		 * jump we leave it width-1 rather than clobber a neighbour. */
+		if (G_UNLIKELY (combining_c == 0xFE0F && columns == 1 &&
+		                base_col + 2 <= m_column_count &&
+		                m_screen->cursor.col == base_col + 1)) {
+			cleanup_fragments(base_col + 1, base_col + 2);
+			_vte_row_data_fill(row, &basic_cell, base_col + 1);
+			_vte_row_data_expand(row, base_col + 2);
+			VteCell *base = _vte_row_data_get_writable(row, base_col);
+			base->attr.set_columns(2);
+			VteCell *frag = _vte_row_data_get_writable(row, base_col + 1);
+			frag->c = c;
+			frag->attr = base->attr;
+			frag->attr.set_fragment(true);
+			if (_vte_row_data_length(row) > m_column_count)
+				cleanup_fragments(m_column_count, _vte_row_data_length(row));
+			_vte_row_data_shrink(row, m_column_count);
+			m_screen->cursor.col = base_col + 2;
 		}
 
 		goto done;
