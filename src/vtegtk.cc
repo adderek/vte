@@ -9171,6 +9171,129 @@ catch (...)
 }
 
 /**
+ * vte_terminal_tilix_fold_title_at:
+ * @terminal: a #VteTerminal
+ * @y: pixel Y coordinate relative to the widget
+ *
+ * Returns the title of the fold whose header is on the row at @y (any
+ * column, open or finished fold).  The header is an overlay drawn over the
+ * grid, so its text is not reachable through the normal selection.
+ *
+ * Returns: (transfer full) (nullable): newly-allocated title, or %NULL if
+ *   the row is not a fold header.  Free with g_free().
+ */
+extern "C" __attribute__((__visibility__("default")))
+char*
+vte_terminal_tilix_fold_title_at(VteTerminal* terminal,
+                                 double y) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), nullptr);
+        auto const* f = IMPL(terminal)->fold_header_at(y);
+        return f ? g_strdup(f->title.c_str()) : nullptr;
+}
+catch (...)
+{
+        vte::log_exception();
+        return nullptr;
+}
+
+/**
+ * vte_terminal_tilix_close_innermost_fold:
+ * @terminal: a #VteTerminal
+ *
+ * Aborts the innermost open fold as if its fold-end had arrived with
+ * summary=aborted (emits tilix-fold-end).  Releases a fold viewport left
+ * active with no open fold.  Recovery for programs that print fold-start
+ * without a matching fold-end.
+ *
+ * Returns: %TRUE if anything changed.
+ */
+extern "C" __attribute__((__visibility__("default")))
+gboolean
+vte_terminal_tilix_close_innermost_fold(VteTerminal* terminal) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), FALSE);
+        return IMPL(terminal)->abort_innermost_fold();
+}
+catch (...)
+{
+        vte::log_exception();
+        return FALSE;
+}
+
+/**
+ * vte_terminal_tilix_close_all_folds:
+ * @terminal: a #VteTerminal
+ *
+ * Aborts every open fold (emits tilix-fold-end for each) and releases the
+ * fold viewport, so no fold is active afterwards.  Finished folds are kept.
+ *
+ * Returns: the number of folds closed, or -1 on error.
+ */
+extern "C" __attribute__((__visibility__("default")))
+long
+vte_terminal_tilix_close_all_folds(VteTerminal* terminal) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), -1);
+        return IMPL(terminal)->abort_all_folds();
+}
+catch (...)
+{
+        vte::log_exception();
+        return -1;
+}
+
+/**
+ * vte_terminal_tilix_set_all_folds_collapsed:
+ * @terminal: a #VteTerminal
+ * @collapsed: %TRUE to collapse, %FALSE to expand
+ *
+ * Collapses or expands every finished fold that has content to hide.
+ *
+ * Returns: the number of folds whose state changed, or -1 on error.
+ */
+extern "C" __attribute__((__visibility__("default")))
+long
+vte_terminal_tilix_set_all_folds_collapsed(VteTerminal* terminal,
+                                           gboolean collapsed) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), -1);
+        return IMPL(terminal)->set_all_folds_collapsed(collapsed != FALSE);
+}
+catch (...)
+{
+        vte::log_exception();
+        return -1;
+}
+
+/**
+ * vte_terminal_tilix_count_folds:
+ * @terminal: a #VteTerminal
+ * @open_only: %TRUE to count only open folds
+ *
+ * Returns: the number of open folds (a fold viewport left active with no
+ *   open fold counts as one), or of all fold records; -1 on error.
+ */
+extern "C" __attribute__((__visibility__("default")))
+long
+vte_terminal_tilix_count_folds(VteTerminal* terminal,
+                               gboolean open_only) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), -1);
+        return IMPL(terminal)->count_folds(open_only != FALSE);
+}
+catch (...)
+{
+        vte::log_exception();
+        return -1;
+}
+
+/**
  * vte_terminal_tilix_get_fold_debug_info:
  * @terminal: a #VteTerminal
  *

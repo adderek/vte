@@ -519,6 +519,13 @@ public:
         void deactivate_fold_viewport(char const* reason);
         bool evict_stale_folds();
         FoldSection* fold_at_toggle_area(double x, double y);
+        FoldSection const* fold_header_at(double y) const;
+        void drop_folds_in_rows(vte::grid::row_t from, vte::grid::row_t to);
+        /* User recovery actions (context menu). */
+        bool abort_innermost_fold();
+        long abort_all_folds();
+        long set_all_folds_collapsed(bool collapsed);
+        long count_folds(bool open_only) const noexcept;
         void emit_tilix_fold_start(std::string const& params);
         void emit_tilix_fold_end(std::string const& params);
         void emit_tilix_folds_cleared();

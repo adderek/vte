@@ -576,6 +576,23 @@ Terminal::on_fold_start(std::string const& raw_params)
                 return;
         }
 
+        /* Drop abandoned open folds that start on this very row.  A fold whose
+         * fold-end never arrived and that produced no output before another
+         * fold-start landed on the same row can never be closed or rendered
+         * meaningfully — keeping it piles duplicate headers on one row and
+         * (via the nesting stack below) pins the viewport open forever.  This
+         * happens in practice when shell integration emits fold-start more than
+         * once per prompt, e.g. from a DEBUG trap that traces its own arming
+         * function. */
+        for (auto it = m_folds.begin(); it != m_folds.end(); ) {
+                if (it->second.end_row < 0 && it->second.header_row == abs_row) {
+                        m_pending_folds.erase(it->first);
+                        it = m_folds.erase(it);
+                } else {
+                        ++it;
+                }
+        }
+
         /* Bound m_folds before inserting a new entry; if the cap is reached and
          * nothing is evictable, ignore the fold (output still displays normally,
          * it just isn't foldable). */
@@ -596,8 +613,11 @@ Terminal::on_fold_start(std::string const& raw_params)
          * restore the outer sandbox instead of dropping it.  Cap the stack so a
          * hostile stream of unmatched fold-starts can't grow it without bound;
          * at the cap the oldest (outermost) parent is forgotten — degrades to
-         * the previous no-nesting behaviour. */
-        if (m_fold_viewport_active) {
+         * the previous no-nesting behaviour.  A fold starting on the row the
+         * active viewport already begins at is not real nesting (the parent has
+         * no content yet); pushing it would leave a stack entry that fold-end
+         * restores instead of deactivating, pinning the viewport open. */
+        if (m_fold_viewport_active && m_fold_viewport_top_abs != abs_row + 1) {
                 static constexpr size_t k_fold_stack_max = 64;
                 if (m_fold_viewport_stack.size() >= k_fold_stack_max)
                         m_fold_viewport_stack.erase(m_fold_viewport_stack.begin());
@@ -741,6 +761,71 @@ Terminal::on_fold_end(std::string const& raw_params)
                 }
         }
 
+        /* Close abandoned nested folds.  The fold that is ending now belongs to
+         * a command that finished (or whose connection died).  Any fold that is
+         * still open and started below it on the normal screen was produced by
+         * output inside this fold's execution — e.g. folds streamed from a
+         * remote shell over an ssh session that was terminated: their fold-end
+         * OSC lived on the far side of the dead link and can never arrive.
+         * Close them so the fold viewport / PTY sandbox they hold is released
+         * instead of pinning the terminal (alternate screen left displayed,
+         * mouse tracking still on, wheel faked into arrow keys, normal-screen
+         * history unreachable) until a manual reset. */
+        for (auto& [inner_id, inner] : m_folds) {
+                if (inner.end_row >= 0 || inner.header_row <= fold.header_row)
+                        continue;
+                auto const irow = m_screen->cursor.row;
+                auto const iscroll = m_screen->insert_delta - inner.start_insert_delta;
+                inner.end_row = std::min(std::max(irow, inner.header_row + iscroll),
+                                         (vte::grid::row_t)m_screen->row_data->next());
+                inner.summary = "aborted";
+                inner.status = FoldStatus::none;
+                inner.tags.clear();
+                m_pending_folds.erase(inner_id);
+                /* Mirror the fold's lifecycle state change in the D layer so the
+                 * mirrored map and the fold diagnostics log stay in sync. */
+                emit_tilix_fold_end("id=" + inner_id + ";summary=aborted;row=" +
+                                    std::to_string(inner.end_row));
+        }
+        fold_cache_invalidate();
+
+        /* The aborted folds above may have owned the active viewport (a fold
+         * viewport belongs to the deepest open fold).  If its owner is gone,
+         * restore the nearest still-open stacked ancestor viewport, or release
+         * the viewport entirely when no ancestor of the ended fold remains. */
+        if (m_fold_viewport_active) {
+                auto const owner_open = [this] {
+                        for (auto const& [fid, f] : m_folds)
+                                if (f.end_row < 0 &&
+                                    f.header_row + 1 == m_fold_viewport_top_abs)
+                                        return true;
+                        return false;
+                }();
+                if (!owner_open) {
+                        bool restored = false;
+                        while (!m_fold_viewport_stack.empty()) {
+                                auto const parent_top = m_fold_viewport_stack.back();
+                                m_fold_viewport_stack.pop_back();
+                                for (auto const& [fid, f] : m_folds) {
+                                        if (f.end_row < 0 &&
+                                            f.header_row + 1 == parent_top) {
+                                                m_fold_viewport_top_abs = parent_top;
+                                                fold_content_scrollback_clear("fold-end-nested-abort");
+                                                m_fold_pty_reported_rows = 0;
+                                                apply_fold_pty_size();
+                                                reset_scrolling_region();
+                                                restored = true;
+                                                break;
+                                        }
+                                }
+                                if (restored)
+                                        break;
+                        }
+                        if (!restored)
+                                deactivate_fold_viewport("fold-end-abort-all");
+                }
+        }
+
         evict_stale_folds();
 
         /* Always repaint: status color changes whether fold is expanded or collapsed. */
@@ -803,6 +888,209 @@ Terminal::fold_at_toggle_area(double x, double y)
                         return &f;
         for (auto& f : m_fold_history)
                 if (toggleable(f))
+                        return &f;
+        return nullptr;
+}
+
+/* Forget folds whose header row lies in [from, to] because those rows were just
+ * erased in place (ED inside a fold viewport, or ED 0 below the cursor).  The
+ * records would otherwise keep pointing at rows that now hold new output:
+ * their headers get drawn over the new text, a collapsed one hides it, and a
+ * new fold starting on the same row competes with the dead one for hit-tests —
+ * the terminal looks like it "stopped folding" after Ctrl+L.  Open folds that
+ * hold the viewport (owner or stacked parent) are kept: the app is still
+ * running inside them.  Notifies the D layer when anything was dropped. */
+void
+Terminal::drop_folds_in_rows(vte::grid::row_t from, vte::grid::row_t to)
+{
+        if (m_screen != &m_normal_screen || from > to)
+                return;
+        if (m_folds.empty() && m_fold_history.empty() && m_pending_folds.empty())
+                return;
+
+        auto const in_range = [from, to](FoldSection const& f) {
+                return f.header_row >= from && f.header_row <= to;
+        };
+        auto const holds_viewport = [this](FoldSection const& f) {
+                if (!m_fold_viewport_active || f.end_row >= 0)
+                        return false;
+                auto const top = f.header_row + 1;
+                return top == m_fold_viewport_top_abs ||
+                       std::find(m_fold_viewport_stack.begin(),
+                                 m_fold_viewport_stack.end(), top) != m_fold_viewport_stack.end();
+        };
+
+        size_t dropped = 0;
+        for (auto it = m_folds.begin(); it != m_folds.end(); ) {
+                if (!in_range(it->second) || holds_viewport(it->second)) {
+                        ++it;
+                        continue;
+                }
+                /* A deferred restart of this id that lies outside the erased rows
+                 * is still a live fold: promote it instead of losing it. */
+                auto pending = m_pending_folds.find(it->first);
+                if (pending != m_pending_folds.end() && !in_range(pending->second)) {
+                        it->second = std::move(pending->second);
+                        m_pending_folds.erase(pending);
+                        ++it;
+                } else {
+                        if (pending != m_pending_folds.end())
+                                m_pending_folds.erase(pending);
+                        it = m_folds.erase(it);
+                }
+                ++dropped;
+        }
+        for (auto it = m_pending_folds.begin(); it != m_pending_folds.end(); ) {
+                if (in_range(it->second)) {
+                        it = m_pending_folds.erase(it);
+                        ++dropped;
+                } else {
+                        ++it;
+                }
+        }
+        auto const old_history = m_fold_history.size();
+        m_fold_history.erase(std::remove_if(m_fold_history.begin(), m_fold_history.end(), in_range),
+                             m_fold_history.end());
+        dropped += old_history - m_fold_history.size();
+
+        if (dropped == 0)
+                return;
+        _vte_debug_print(vte::debug::category::MISC,
+                         "tilix-vte: dropped {} fold(s) with header in erased rows [{}, {}]",
+                         dropped, from, to);
+        fold_cache_invalidate();
+        invalidate_all();
+        queue_adjustment_changed();
+        emit_tilix_folds_cleared();
+}
+
+/* User action: abort the innermost open fold as if its fold-end had arrived
+ * with summary=aborted.  Recovery for a program that printed fold-start and
+ * never fold-end.  on_fold_end() restores a stacked parent viewport and closes
+ * anything nested below.  A viewport with no open fold left to own it is
+ * released.  Returns true if anything changed. */
+bool
+Terminal::abort_innermost_fold()
+{
+        if (m_screen != &m_normal_screen)
+                return false;
+        std::string best_id;
+        vte::grid::row_t best_row = -1;
+        for (auto const& [id, f] : m_folds)
+                if (f.end_row < 0 && f.header_row > best_row) {
+                        best_row = f.header_row;
+                        best_id = id;
+                }
+        for (auto const& [id, f] : m_pending_folds)
+                if (f.header_row > best_row) {
+                        best_row = f.header_row;
+                        best_id = id;
+                }
+        if (best_id.empty()) {
+                if (!m_fold_viewport_active)
+                        return false;
+                deactivate_fold_viewport("user-close-innermost-orphan");
+                return true;
+        }
+        on_fold_end("id=" + best_id + ";summary=aborted");
+        /* A restart whose base record is gone isn't consumed by on_fold_end(). */
+        m_pending_folds.erase(best_id);
+        return true;
+}
+
+/* User action: abort every open fold (outermost first; on_fold_end() closes
+ * the nested ones) and release the fold viewport, so no fold is active.
+ * Finished folds are kept.  Returns the number of fold-ends issued. */
+long
+Terminal::abort_all_folds()
+{
+        if (m_screen != &m_normal_screen)
+                return 0;
+        long closed = 0;
+        /* Each pass ends at least one open fold or pending restart; bound the
+         * loop anyway so a logic slip can't hang the UI. */
+        auto passes = m_folds.size() + m_pending_folds.size() + 1;
+        while (passes-- > 0) {
+                std::string best_id;
+                vte::grid::row_t best_row = std::numeric_limits<vte::grid::row_t>::max();
+                for (auto const& [id, f] : m_folds)
+                        if (f.end_row < 0 && f.header_row < best_row) {
+                                best_row = f.header_row;
+                                best_id = id;
+                        }
+                for (auto const& [id, f] : m_pending_folds)
+                        if (f.header_row < best_row) {
+                                best_row = f.header_row;
+                                best_id = id;
+                        }
+                if (best_id.empty())
+                        break;
+                on_fold_end("id=" + best_id + ";summary=aborted");
+                /* A restart whose base record is gone isn't consumed by on_fold_end(). */
+                m_pending_folds.erase(best_id);
+                ++closed;
+        }
+        deactivate_fold_viewport("user-close-all");
+        return closed;
+}
+
+/* User action: collapse or expand every finished fold that has content to
+ * hide.  Returns the number of folds whose state changed. */
+long
+Terminal::set_all_folds_collapsed(bool collapsed)
+{
+        long changed = 0;
+        auto const apply = [&](FoldSection& f) {
+                if (f.end_row < 0 || f.end_row <= f.header_row + 1 || f.collapsed == collapsed)
+                        return;
+                f.collapsed = collapsed;
+                ++changed;
+        };
+        for (auto& [id, f] : m_folds)
+                apply(f);
+        for (auto& f : m_fold_history)
+                apply(f);
+        if (changed) {
+                fold_cache_invalidate();
+                invalidate_all();
+                queue_adjustment_changed();
+        }
+        return changed;
+}
+
+/* Number of open folds (including deferred restarts) or of all fold records. */
+long
+Terminal::count_folds(bool open_only) const noexcept
+{
+        long open = (long)m_pending_folds.size();
+        for (auto const& [id, f] : m_folds)
+                if (f.end_row < 0)
+                        ++open;
+        /* A viewport left active with no open fold is still something to close. */
+        if (open == 0 && m_fold_viewport_active)
+                open = 1;
+        if (open_only)
+                return open;
+        return (long)(m_folds.size() + m_fold_history.size() + m_pending_folds.size());
+}
+
+/* Find the fold whose header is drawn on the row at widget-relative pixel y,
+ * any column and any lifecycle state.  Same lookup as the header renderer in
+ * draw_rows(): open folds first, then finished history.  Folds are
+ * normal-screen only.  Returns nullptr when the row is not a fold header. */
+Terminal::FoldSection const*
+Terminal::fold_header_at(double y) const
+{
+        if (m_screen != &m_normal_screen)
+                return nullptr;
+        if (m_folds.empty() && m_fold_history.empty())
+                return nullptr;
+        auto const row = pixel_to_row((vte::view::coord_t)(y - m_border.top));
+        for (auto const& [id, f] : m_folds)
+                if (f.header_row == row)
+                        return &f;
+        for (auto const& f : m_fold_history)
+                if (f.end_row >= 0 && f.header_row == row)
                         return &f;
         return nullptr;
 }
@@ -12038,8 +12326,19 @@ Terminal::reset(bool clear_tabstops,
                 m_fold_history.clear();
                 m_pending_folds.clear();
                 fold_cache_invalidate();
+                /* Restore the full-screen winsize: the app on the PTY was told a
+                 * fold-reduced row count and would otherwise keep using it after
+                 * the reset (visible as a terminal that scrolls in a sub-window
+                 * of itself). m_fold_pty_reported_rows was zeroed above so this
+                 * always resends. */
+                apply_fold_pty_size();
                 emit_tilix_folds_cleared();
 	}
+        /* Release a stuck fold viewport on a soft reset too: the fold records
+         * stay valid (the ring wasn't touched) but the PTY size override and the
+         * DECSTBM offset must not survive a reset the app asked for. No-op when
+         * the hard-reset path above already cleared it. */
+        deactivate_fold_viewport("reset");
         /* DECSCUSR cursor style */
         set_cursor_style(CursorStyle::eTERMINAL_DEFAULT);
 	/* Reset restricted scrolling regions, leave insert mode, make

@@ -203,6 +203,10 @@ Terminal::clear_screen()
                                 }
                         }
                 }
+                /* Nested folds whose headers were in the wiped rows are gone with
+                 * them (e.g. Ctrl+L at a prompt inside an outer fold); the fold
+                 * owning the viewport stays open. */
+                drop_folds_in_rows(abs_top, abs_bottom);
                 /* Home cursor to fold origin (DECOM is on, so set_cursor_coords(0,0) is correct). */
                 set_cursor_coords(0, 0);
                 invalidate_rows(abs_top, abs_bottom);
@@ -284,6 +288,8 @@ Terminal::clear_above_current()
                         rowdata->attr.bidi_flags = get_bidi_flags();
 		}
 	}
+        /* Folds whose header row was just erased are gone with it. */
+        drop_folds_in_rows(abs_top, m_screen->cursor.row - 1);
         /* Repaint the cleared area. No need to extend, set_hard_wrapped() took care of
          * invalidating the context lines if necessary. */
         invalidate_rows(abs_top, m_screen->cursor.row - 1);
@@ -805,6 +811,9 @@ Terminal::clear_below_current()
                 if (i > m_screen->cursor.row)
                         rowdata->attr.bidi_flags = get_bidi_flags();
 	}
+        /* Folds whose header row was fully erased (below the cursor row) are
+         * gone with it, e.g. `clear` implemented as CUP + ED 0. */
+        drop_folds_in_rows(m_screen->cursor.row + 1, m_screen->insert_delta + m_row_count - 1);
         /* Repaint the cleared area (might need to extend upwards). */
         invalidate_rows_and_context(m_screen->cursor.row, m_screen->insert_delta + m_row_count - 1);
 
