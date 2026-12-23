@@ -519,6 +519,7 @@ public:
         void deactivate_fold_viewport(char const* reason);
         bool evict_stale_folds();
         FoldSection* fold_at_toggle_area(double x, double y);
+        FoldSection const* fold_header_at_y(double y) const;
         void emit_tilix_fold_start(std::string const& params);
         void emit_tilix_fold_end(std::string const& params);
         void emit_tilix_folds_cleared();

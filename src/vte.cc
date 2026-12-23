@@ -807,6 +807,27 @@ Terminal::fold_at_toggle_area(double x, double y)
         return nullptr;
 }
 
+/* Find the fold whose header is drawn on the row at widget-relative pixel
+ * @y, any column, open or finished.  Same lookup as the header drawing in
+ * draw_rows(): m_folds first (any state), then finished m_fold_history
+ * entries.  Folds are normal-screen only.  Returns nullptr when none. */
+Terminal::FoldSection const*
+Terminal::fold_header_at_y(double y) const
+{
+        if (m_folds.empty() && m_fold_history.empty())
+                return nullptr;
+        if (m_screen != &m_normal_screen)
+                return nullptr;
+        auto const row = pixel_to_row((vte::view::coord_t)(y - m_border.top));
+        for (auto const& [id, f] : m_folds)
+                if (f.header_row == row)
+                        return &f;
+        for (auto const& f : m_fold_history)
+                if (f.end_row >= 0 && f.header_row == row)
+                        return &f;
+        return nullptr;
+}
+
 /* Compute the header background color for a fold based on its lifecycle state
  * and status.  Rendering logic lives here; business data lives in FoldSection.
  *

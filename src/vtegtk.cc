@@ -9171,6 +9171,34 @@ catch (...)
 }
 
 /**
+ * vte_terminal_tilix_fold_title_at:
+ * @terminal: a #VteTerminal
+ * @y: pixel Y coordinate relative to the widget
+ *
+ * Looks up the fold whose header is on the row at @y (any column; open or
+ * finished fold).  The coordinate is widget-relative; padding/border is
+ * accounted for internally.
+ *
+ * Returns: (transfer full) (nullable): a newly allocated copy of that fold's
+ *   title (free with g_free()), or %NULL if no fold header is at @y.
+ */
+extern "C" __attribute__((__visibility__("default")))
+char*
+vte_terminal_tilix_fold_title_at(VteTerminal* terminal,
+                                 double y) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), nullptr);
+        auto const* f = IMPL(terminal)->fold_header_at_y(y);
+        return f ? g_strdup(f->title.c_str()) : nullptr;
+}
+catch (...)
+{
+        vte::log_exception();
+        return nullptr;
+}
+
+/**
  * vte_terminal_tilix_get_fold_debug_info:
  * @terminal: a #VteTerminal
  *
