@@ -523,6 +523,7 @@ public:
         FoldSection const* fold_header_at(double y) const;
         void truncate_folds_at(vte::grid::row_t row);
         void drop_folds_in_rows(vte::grid::row_t from, vte::grid::row_t to);
+        void expand_folds_around(vte::grid::row_t from, vte::grid::row_t to);
         /* User recovery actions (context menu). */
         bool abort_innermost_fold();
         long abort_all_folds();
@@ -1829,6 +1830,7 @@ public:
 
         inline void maybe_retreat_cursor();
         inline void home_cursor();
+        void mirror_clear_screen();
         inline void clear_screen();
         inline void clear_current_line();
         inline void clear_above_current();

@@ -179,10 +179,56 @@ Terminal::home_cursor()
         set_cursor_coords(0, 0);
 }
 
+/* What tmux does when the whole screen is cleared: the rows down to the last
+ * used one move into the history.  Without it the history of the mirror would
+ * lack them.  The cursor keeps its place on the screen. */
+void
+Terminal::mirror_clear_screen()
+{
+        auto const top = m_screen->insert_delta;
+        auto used = 0l;
+        for (auto i = 0l; i < m_row_count && top + i < long(m_screen->row_data->next()); i++) {
+                auto const rowdata = m_screen->row_data->index(top + i);
+                /* Cells erased with a background colour are not in use. */
+                for (auto col = 0u; rowdata && col < _vte_row_data_length(rowdata); col++) {
+                        if (_vte_row_data_get(rowdata, col)->c != 0) {
+                                used = i + 1;
+                                break;
+                        }
+                }
+        }
+        auto const row = m_screen->cursor.row - top;
+        auto const blank = top + used;
+        bool const not_default_bg = (m_color_defaults.attr.back() != VTE_DEFAULT_BG);
+        for (auto i = blank; i < blank + m_row_count; i++) {
+                if (i >= long(m_screen->row_data->next()))
+                        ring_append(false);
+                auto rowdata = m_screen->row_data->index_writable(i);
+                _vte_row_data_shrink(rowdata, 0);
+                if (not_default_bg)
+                        _vte_row_data_fill(rowdata, &m_color_defaults, m_column_count);
+                set_hard_wrapped(i);
+                rowdata->attr.bidi_flags = get_bidi_flags();
+        }
+        m_screen->insert_delta = blank;
+        m_screen->cursor.row = blank + row;
+        m_screen->cursor_advanced_by_graphic_character = false;
+        /* A finished fold must not hide what is written now. */
+        truncate_folds_at(blank);
+        adjust_adjustments();
+        invalidate_all();
+        m_text_deleted_flag = TRUE;
+}
+
 void
 Terminal::clear_screen()
 {
         maybe_retreat_cursor();
+
+        if (m_tilix_mirror && m_screen == &m_normal_screen) {
+                mirror_clear_screen();
+                return;
+        }
 
         /* ED 2 normally ignores scrolling region margins and clears the whole
          * screen by appending blank rows.  When a fold viewport is active we
@@ -765,6 +811,12 @@ void
 Terminal::clear_below_current()
 {
         maybe_retreat_cursor();
+
+        if (m_tilix_mirror && m_screen == &m_normal_screen &&
+            m_screen->cursor.row == m_screen->insert_delta && m_screen->cursor.col == 0) {
+                mirror_clear_screen();
+                return;
+        }
 
 	/* If the cursor is actually on the screen, clear the rest of the
 	 * row the cursor is on and all of the rows below the cursor. */

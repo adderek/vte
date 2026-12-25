@@ -894,6 +894,30 @@ Terminal::set_fold_state(std::string const& id, vte::grid::row_t header_row, boo
         }
 }
 
+/* Opens the folds that hide any of these rows. */
+void
+Terminal::expand_folds_around(vte::grid::row_t from, vte::grid::row_t to)
+{
+        if (m_screen != &m_normal_screen)
+                return;
+        auto changed = false;
+        auto const expand = [&](FoldSection& f) {
+                if (f.collapsed && f.end_row >= 0 && from < f.end_row && to > f.header_row) {
+                        f.collapsed = false;
+                        changed = true;
+                }
+        };
+        for (auto& [id, f] : m_folds)
+                expand(f);
+        for (auto& f : m_fold_history)
+                expand(f);
+        if (!changed)
+                return;
+        fold_cache_invalidate();
+        invalidate_all();
+        queue_adjustment_changed();
+}
+
 /* Hit-test the fold toggle area: the first 3 columns (level digit plus
  * up-to-2-cell symbol) of a toggleable fold header row.  Coordinates are
  * widget-relative; padding/border is subtracted here.  Toggleable means
@@ -12996,17 +13020,17 @@ Terminal::search_rows(pcre2_match_context_8 *match_context,
 
 	g_string_free (row_text, TRUE);
 
+        expand_folds_around(start_row, end_row);
 	select_text(start_col, start_row, end_col, end_row);
-	/* Quite possibly the math here should not access the scroll values directly... */
-        auto const value = m_screen->scroll_delta;
-        auto const page_size = m_row_count;
-	if (backward) {
-		if (end_row < value || end_row > value + page_size - 1)
-			queue_adjustment_value_changed_clamped(end_row - page_size + 1);
-	} else {
-		if (start_row < value || start_row > value + page_size - 1)
-			queue_adjustment_value_changed_clamped(start_row);
-	}
+        /* Show the match in the middle, with what is around it, unless it is on
+         * the screen already.  Rows hidden by folds take no place there. */
+        auto const lower = scroll_limit_lower();
+        auto const visual = [&](vte::grid::row_t row) {
+                return long(row - lower) - hidden_rows_before(row);
+        };
+        auto const top = visual(vte::grid::row_t(ceil(m_screen->scroll_delta)));
+        if (visual(start_row) < top || visual(end_row) > top + m_row_count - 1)
+                queue_adjustment_value_changed_clamped(double(vis_to_phys(std::max(visual(start_row) - m_row_count / 2, 0l))));
 
 	return true;
 }
