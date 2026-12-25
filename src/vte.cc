@@ -13020,17 +13020,7 @@ Terminal::search_rows(pcre2_match_context_8 *match_context,
 
 	g_string_free (row_text, TRUE);
 
-        expand_folds_around(start_row, end_row);
-	select_text(start_col, start_row, end_col, end_row);
-        /* Show the match in the middle, with what is around it, unless it is on
-         * the screen already.  Rows hidden by folds take no place there. */
-        auto const lower = scroll_limit_lower();
-        auto const visual = [&](vte::grid::row_t row) {
-                return long(row - lower) - hidden_rows_before(row);
-        };
-        auto const top = visual(vte::grid::row_t(ceil(m_screen->scroll_delta)));
-        if (visual(start_row) < top || visual(end_row) > top + m_row_count - 1)
-                queue_adjustment_value_changed_clamped(double(vis_to_phys(std::max(visual(start_row) - m_row_count / 2, 0l))));
+        show_match({start_row, start_col, end_row, end_col});
 
 	return true;
 }
@@ -13073,6 +13063,128 @@ Terminal::search_rows_iter(pcre2_match_context_8 *match_context,
 	}
 
 	return false;
+}
+
+/* All matches in one line, which may be wrapped over several rows. */
+void
+Terminal::search_matches(pcre2_match_context_8* match_context,
+                         pcre2_match_data_8* match_data,
+                         vte::grid::row_t start_row,
+                         vte::grid::row_t end_row,
+                         std::vector<SearchHit>& hits)
+{
+        auto const text = vte::take_freeable(g_string_new(nullptr));
+        get_text(start_row, 0, end_row, 0, false /* block */, false /* preserve_empty */, text.get(), nullptr);
+
+        auto const match_fn = m_search_regex->jited() ? pcre2_jit_match_8 : pcre2_match_8;
+        auto offset = gsize{0};
+        while (offset < text->len) {
+                auto const r = match_fn(m_search_regex->code(),
+                                        (PCRE2_SPTR8)text->str, text->len,
+                                        offset,
+                                        m_search_regex_match_flags | PCRE2_NO_UTF_CHECK | PCRE2_NOTEMPTY,
+                                        match_data,
+                                        match_context);
+                if (r < 0)
+                        break;
+                auto const* ovector = pcre2_get_ovector_pointer_8(match_data);
+                if (ovector[0] == PCRE2_UNSET || ovector[1] == PCRE2_UNSET || ovector[1] <= ovector[0])
+                        break;
+                hits.push_back({start_row, end_row, ovector[0], ovector[1]});
+                offset = ovector[1];
+        }
+}
+
+/* The place of each character takes long to find, so only for few matches. */
+Terminal::SearchMatch
+Terminal::resolve_hit(SearchHit const& hit)
+{
+        auto const text = vte::take_freeable(g_string_new(nullptr));
+        auto const attrs = &m_search_attrs;
+        get_text(hit.start_row, 0, hit.end_row, 0, false /* block */, false /* preserve_empty */, text.get(), attrs);
+        auto const* first = vte_char_attr_list_get(attrs, hit.start);
+        auto const* last = vte_char_attr_list_get(attrs, hit.end - 1);
+        return {first->row, first->column, last->row, last->column + last->columns};
+}
+
+/* Selects and shows the next match above or below the selection, else the
+ * screen, and goes round at the end.  @index counts from the top, from 1. */
+bool
+Terminal::search_step(bool backward,
+                      long* index,
+                      long* count)
+{
+        *index = *count = 0;
+        if (!m_search_regex)
+                return false;
+
+        auto const match_context = create_match_context();
+        auto const match_data = vte::take_freeable(pcre2_match_data_create_8(1, nullptr));
+        auto matches = std::vector<SearchHit>{};
+        auto const end = vte::grid::row_t(m_screen->row_data->next());
+        for (auto row = vte::grid::row_t(m_screen->row_data->delta()); row < end; ) {
+                auto const start = row;
+                do {
+                        row++;
+                } while (row < end && m_screen->row_data->is_soft_wrapped(row - 1));
+                search_matches(match_context.get(), match_data.get(), start, row, matches);
+        }
+        if (matches.empty())
+                return false;
+
+        /* Matches before @from are above. */
+        auto row = vte::grid::row_t{}, col = 0l;
+        if (!m_selection_resolved.empty()) {
+                row = m_selection_resolved.start_row();
+                col = m_selection_resolved.start_column();
+        } else {
+                auto const top = vte::grid::row_t(ceil(m_screen->scroll_delta));
+                auto const visual = long(top - scroll_limit_lower()) - hidden_rows_before(top);
+                row = backward ? vis_to_phys(visual + m_row_count - 1) + 1 : top;
+        }
+        auto const first = std::lower_bound(matches.begin(), matches.end(), std::pair{row, col},
+                                            [this](SearchHit const& hit, std::pair<vte::grid::row_t, long> const& p) {
+                                                    if (hit.end_row <= p.first || hit.start_row > p.first)
+                                                            return hit.end_row <= p.first;
+                                                    auto const m = resolve_hit(hit);
+                                                    return std::pair{m.start_row, m.start_col} < p;
+                                            });
+        auto next = first;
+        if (backward) {
+                if (next == matches.begin())
+                        next = matches.end();
+                --next;
+        } else {
+                if (next != matches.end() && !m_selection_resolved.empty()) {
+                        auto const m = resolve_hit(*next);
+                        if (m.start_row == row && m.start_col == col)
+                                ++next;
+                }
+                if (next == matches.end())
+                        next = matches.begin();
+        }
+        *index = (next - matches.begin()) + 1;
+        *count = long(matches.size());
+        show_match(resolve_hit(*next));
+        return true;
+}
+
+/* Selects a match and brings it on the screen, out of a fold too. */
+void
+Terminal::show_match(SearchMatch const& match)
+{
+        auto const& [start_row, start_col, end_row, end_col] = match;
+        expand_folds_around(start_row, end_row);
+        select_text(start_col, start_row, end_col, end_row);
+        /* In the middle, with what is around it, unless it is on the screen
+         * already.  Rows hidden by folds take no place there. */
+        auto const lower = scroll_limit_lower();
+        auto const visual = [&](vte::grid::row_t row) {
+                return long(row - lower) - hidden_rows_before(row);
+        };
+        auto const top = visual(vte::grid::row_t(ceil(m_screen->scroll_delta)));
+        if (visual(start_row) < top || visual(end_row) > top + m_row_count - 1)
+                queue_adjustment_value_changed_clamped(double(vis_to_phys(std::max(visual(start_row) - m_row_count / 2, 0l))));
 }
 
 bool

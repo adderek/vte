@@ -9291,6 +9291,37 @@ catch (...)
 }
 
 /**
+ * vte_terminal_tilix_search:
+ * @terminal: a #VteTerminal
+ * @backward: whether to look for an older match
+ * @index: (out): the number of the match, from the top, from 1
+ * @count: (out): how many there are
+ *
+ * Selects and shows the next match of the regex set with
+ * vte_terminal_search_set_regex().  Unlike vte_terminal_search_find_next() it
+ * finds every match in a line, and always goes round at the end.
+ *
+ * Returns: %TRUE if there is a match
+ */
+extern "C" __attribute__((__visibility__("default")))
+gboolean
+vte_terminal_tilix_search(VteTerminal* terminal,
+                          gboolean backward,
+                          long* index,
+                          long* count) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), FALSE);
+        g_return_val_if_fail(index && count, FALSE);
+        return IMPL(terminal)->search_step(backward != FALSE, index, count);
+}
+catch (...)
+{
+        vte::log_exception();
+        return FALSE;
+}
+
+/**
  * vte_terminal_tilix_set_mirror:
  * @terminal: a #VteTerminal
  * @mirror: %TRUE if another emulator runs the application

@@ -1720,6 +1720,27 @@ public:
                               vte::grid::row_t end_row,
                               bool backward);
         bool search_find(bool backward);
+        struct SearchMatch {
+                vte::grid::row_t start_row;
+                long start_col;
+                vte::grid::row_t end_row;
+                long end_col;
+        };
+        /* A match as bytes in the text of a line, which has these rows. */
+        struct SearchHit {
+                vte::grid::row_t start_row;
+                vte::grid::row_t end_row;
+                gsize start;
+                gsize end;
+        };
+        void search_matches(pcre2_match_context_8* match_context,
+                            pcre2_match_data_8* match_data,
+                            vte::grid::row_t start_row,
+                            vte::grid::row_t end_row,
+                            std::vector<SearchHit>& hits);
+        SearchMatch resolve_hit(SearchHit const& hit);
+        bool search_step(bool backward, long* index, long* count);
+        void show_match(SearchMatch const& match);
         bool search_set_wrap_around(bool wrap);
 
         void set_size(long columns,
