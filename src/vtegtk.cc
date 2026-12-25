@@ -9270,6 +9270,27 @@ catch (...)
 }
 
 /**
+ * vte_terminal_tilix_get_folds:
+ * @terminal: a #VteTerminal
+ *
+ * Returns: (transfer full): a line for each finished fold: 1 if it is
+ *   collapsed, else 0, a space and its ID
+ */
+extern "C" __attribute__((__visibility__("default")))
+char*
+vte_terminal_tilix_get_folds(VteTerminal* terminal) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), nullptr);
+        return g_strdup(IMPL(terminal)->finished_folds().c_str());
+}
+catch (...)
+{
+        vte::log_exception();
+        return nullptr;
+}
+
+/**
  * vte_terminal_tilix_set_mirror:
  * @terminal: a #VteTerminal
  * @mirror: %TRUE if another emulator runs the application

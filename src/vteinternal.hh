@@ -515,6 +515,7 @@ public:
         long hidden_rows_before_cached(vte::grid::row_t row) const noexcept;
 
         void on_fold_start(std::string const& params);
+        std::string finished_folds() const;
         void on_fold_end(std::string const& params);
         void deactivate_fold_viewport(char const* reason);
         bool evict_stale_folds();

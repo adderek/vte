@@ -844,6 +844,22 @@ Terminal::on_fold_end(std::string const& raw_params)
         emit_tilix_fold_end(raw_params + ";row=" + std::to_string(end_row));
 }
 
+/* One line per finished fold, older folds of a reused ID first. */
+std::string
+Terminal::finished_folds() const
+{
+        std::string out;
+        auto const add = [&out](FoldSection const& fold) {
+                if (fold.end_row >= 0)
+                        out += (fold.collapsed ? "1 " : "0 ") + fold.id + "\n";
+        };
+        for (auto const& fold : m_fold_history)
+                add(fold);
+        for (auto const& [id, fold] : m_folds)
+                add(fold);
+        return out;
+}
+
 /* Called by D code (via vte_terminal_tilix_set_fold_state) to collapse/expand a fold.
  * header_row disambiguates when multiple folds share the same ID. */
 void
