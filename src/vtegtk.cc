@@ -9270,6 +9270,30 @@ catch (...)
 }
 
 /**
+ * vte_terminal_tilix_set_mirror:
+ * @terminal: a #VteTerminal
+ * @mirror: %TRUE if another emulator runs the application
+ *
+ * For a terminal without a PTY that shows a pane of another terminal emulator
+ * (tmux control mode). That one answers queries, and the application draws for
+ * its screen, so folds get no viewport of their own. User input is still
+ * reported through #VteTerminal::commit. Set it before feeding any data.
+ */
+extern "C" __attribute__((__visibility__("default")))
+void
+vte_terminal_tilix_set_mirror(VteTerminal* terminal,
+                              gboolean mirror) noexcept
+try
+{
+        g_return_if_fail(VTE_IS_TERMINAL(terminal));
+        IMPL(terminal)->m_tilix_mirror = mirror != FALSE;
+}
+catch (...)
+{
+        vte::log_exception();
+}
+
+/**
  * vte_terminal_tilix_count_folds:
  * @terminal: a #VteTerminal
  * @open_only: %TRUE to count only open folds

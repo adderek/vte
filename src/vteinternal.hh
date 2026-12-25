@@ -1905,6 +1905,10 @@ public:
                   bool c1 = false,
                   vte::parser::u8SequenceBuilder::Introducer introducer = vte::parser::u8SequenceBuilder::Introducer::DEFAULT,
                   vte::parser::u8SequenceBuilder::ST st = vte::parser::u8SequenceBuilder::ST::DEFAULT) noexcept;
+        /* Shows what another emulator (tmux in control mode) runs: answer no
+         * queries (DA, DSR, DECRQM, OSC colours, ...), no fold viewports. */
+        bool m_tilix_mirror{false};
+
         void reply(vte::parser::Sequence const& seq,
                    vte::parser::u8SequenceBuilder const& builder) noexcept;
 

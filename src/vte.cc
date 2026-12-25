@@ -611,6 +611,13 @@ Terminal::on_fold_start(std::string const& raw_params)
         m_folds[id] = section;
         fold_cache_invalidate();
 
+        /* The application draws for the whole screen of the other emulator:
+         * a sandbox would shift its coordinates. */
+        if (m_tilix_mirror) {
+                emit_tilix_fold_start(raw_params + ";row=" + std::to_string(abs_row));
+                return;
+        }
+
         /* Nested fold: remember the parent viewport top so this fold's end can
          * restore the outer sandbox instead of dropping it.  Cap the stack so a
          * hostile stream of unmatched fold-starts can't grow it without bound;
@@ -637,7 +644,6 @@ Terminal::on_fold_start(std::string const& raw_params)
          * fold header toward the top of the screen. */
         m_fold_pty_size_override = true;
 
-        /* Emit signal with row augmented into params. */
         emit_tilix_fold_start(raw_params + ";row=" + std::to_string(abs_row));
 }
 
@@ -6010,6 +6016,10 @@ void
 Terminal::reply(vte::parser::Sequence const& seq,
                 vte::parser::u8SequenceBuilder const& builder) noexcept
 {
+        /* The other emulator answers the application. */
+        if (m_tilix_mirror)
+                return;
+
         // FIXMEchpe always take c1 & ST from @seq?
         if (seq.type() == VTE_SEQ_OSC &&
             builder.type() == VTE_SEQ_OSC) {
