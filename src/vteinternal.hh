@@ -521,6 +521,7 @@ public:
         bool evict_stale_folds();
         FoldSection* fold_at_toggle_area(double x, double y);
         FoldSection const* fold_header_at(double y) const;
+        void truncate_folds_at(vte::grid::row_t row);
         void drop_folds_in_rows(vte::grid::row_t from, vte::grid::row_t to);
         /* User recovery actions (context menu). */
         bool abort_innermost_fold();

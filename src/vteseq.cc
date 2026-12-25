@@ -813,6 +813,7 @@ Terminal::clear_below_current()
 	}
         /* Folds whose header row was fully erased (below the cursor row) are
          * gone with it, e.g. `clear` implemented as CUP + ED 0. */
+        truncate_folds_at(m_screen->cursor.row);
         drop_folds_in_rows(m_screen->cursor.row + 1, m_screen->insert_delta + m_row_count - 1);
         /* Repaint the cleared area (might need to extend upwards). */
         invalidate_rows_and_context(m_screen->cursor.row, m_screen->insert_delta + m_row_count - 1);

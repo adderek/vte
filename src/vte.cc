@@ -715,6 +715,11 @@ Terminal::on_fold_end(std::string const& raw_params)
          * m_fold_history (so its header/hidden rows persist) and swap in the
          * new one. */
         auto pending = m_pending_folds.find(id);
+        if (pending == m_pending_folds.end() && fold.end_row >= 0) {
+                /* The fold that ends now was erased. This is an older one with
+                 * the same ID: it must not grow over the rows in between. */
+                return;
+        }
         if (pending != m_pending_folds.end()) {
                 /* Archive the old fold before overwriting; cap history to avoid unbounded growth. */
                 if (fold.end_row >= 0) {
@@ -916,6 +921,32 @@ Terminal::fold_at_toggle_area(double x, double y)
         return nullptr;
 }
 
+/* Rows from @row on are erased in place and will be written again: a finished
+ * fold that began above must not hide what comes there. `clear` does this in
+ * terminals whose terminfo clears with ED 0, such as tmux. */
+void
+Terminal::truncate_folds_at(vte::grid::row_t row)
+{
+        if (m_screen != &m_normal_screen)
+                return;
+        auto changed = false;
+        auto const truncate = [row, &changed](FoldSection& f) {
+                if (f.header_row < row && f.end_row > row) {
+                        f.end_row = row;
+                        changed = true;
+                }
+        };
+        for (auto& [id, f] : m_folds)
+                truncate(f);
+        for (auto& f : m_fold_history)
+                truncate(f);
+        if (!changed)
+                return;
+        fold_cache_invalidate();
+        invalidate_all();
+        queue_adjustment_changed();
+}
+
 /* Forget folds whose header row lies in [from, to] because those rows were just
  * erased in place (ED inside a fold viewport, or ED 0 below the cursor).  The
  * records would otherwise keep pointing at rows that now hold new output:
@@ -929,6 +960,7 @@ Terminal::drop_folds_in_rows(vte::grid::row_t from, vte::grid::row_t to)
 {
         if (m_screen != &m_normal_screen || from > to)
                 return;
+        truncate_folds_at(from);
         if (m_folds.empty() && m_fold_history.empty() && m_pending_folds.empty())
                 return;
 
