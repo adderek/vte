@@ -1752,6 +1752,16 @@ compile_regex_for_match(char const* pattern,
         return vte::take_freeable(regex);
 }
 
+static bool
+check_button_get_active(void* button)
+{
+#if VTE_GTK == 3
+        return gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(button));
+#elif VTE_GTK == 4
+        return gtk_check_button_get_active(GTK_CHECK_BUTTON(button));
+#endif /* VTE_GTK */
+}
+
 /* search popover */
 
 #define VTEAPP_TYPE_SEARCH_POPOVER         (vteapp_search_popover_get_type())
@@ -1772,10 +1782,17 @@ struct _VteappSearchPopover {
         GtkWidget* search_prev_button;
         GtkWidget* search_next_button;
         GtkWidget* close_button;
+#if VTE_GTK == 3
         GtkToggleButton* match_case_checkbutton;
         GtkToggleButton* entire_word_checkbutton;
         GtkToggleButton* regex_checkbutton;
         GtkToggleButton* wrap_around_checkbutton;
+#elif VTE_GTK == 4
+        GtkCheckButton* match_case_checkbutton;
+        GtkCheckButton* entire_word_checkbutton;
+        GtkCheckButton* regex_checkbutton;
+        GtkCheckButton* wrap_around_checkbutton;
+#endif /* VTE_GTK */
         GtkWidget* reveal_button;
         GtkWidget* revealer;
         /* end */
@@ -1817,15 +1834,15 @@ vteapp_search_popover_update_regex(VteappSearchPopover* popover)
 #elif VTE_GTK == 4
         auto search_text = gtk_editable_get_text(GTK_EDITABLE(popover->search_entry));
 #endif /* VTE_GTK */
-        bool caseless = gtk_toggle_button_get_active(popover->match_case_checkbutton) == FALSE;
+        auto caseless = !check_button_get_active(popover->match_case_checkbutton);
 
         char* pattern;
-        if (gtk_toggle_button_get_active(popover->regex_checkbutton))
+        if (check_button_get_active(popover->regex_checkbutton))
                 pattern = g_strdup(search_text);
         else
                 pattern = g_regex_escape_string(search_text, -1);
 
-        if (gtk_toggle_button_get_active(popover->regex_checkbutton)) {
+        if (check_button_get_active(popover->regex_checkbutton)) {
                 char* tmp = g_strdup_printf("\\b%s\\b", pattern);
                 g_free(pattern);
                 pattern = tmp;
@@ -1853,6 +1870,11 @@ vteapp_search_popover_update_regex(VteappSearchPopover* popover)
                         popover->has_regex = true;
                         gtk_widget_set_tooltip_text(popover->search_entry, error.message());
                 }
+        } else {
+                // Empty search: unset the regex
+                vte_terminal_search_set_regex(popover->terminal, nullptr, 0);
+                popover->has_regex = false;
+                gtk_widget_set_tooltip_text(popover->search_entry, nullptr);
         }
 
         g_free(pattern);
@@ -1861,10 +1883,10 @@ vteapp_search_popover_update_regex(VteappSearchPopover* popover)
 }
 
 static void
-vteapp_search_popover_wrap_around_toggled(GtkToggleButton* button,
+vteapp_search_popover_wrap_around_toggled(void* button,
                                           VteappSearchPopover* popover)
 {
-        vte_terminal_search_set_wrap_around(popover->terminal, gtk_toggle_button_get_active(button));
+        vte_terminal_search_set_wrap_around(popover->terminal, check_button_get_active(button));
 }
 
 static void
@@ -1882,6 +1904,53 @@ vteapp_search_popover_search_backward(VteappSearchPopover* popover)
                 return;
         vte_terminal_search_find_previous(popover->terminal);
 }
+
+static bool
+vteapp_search_popover_handle_key(VteappSearchPopover* popover,
+                                 unsigned keyval,
+                                 unsigned modifiers)
+{
+        // Plain Enter is already covered by the default widget handling
+        if ((modifiers & gtk_accelerator_get_default_mod_mask()) != GDK_SHIFT_MASK)
+                return false;
+
+        switch (keyval) {
+        case GDK_KEY_ISO_Enter:
+        case GDK_KEY_KP_Enter:
+        case GDK_KEY_Return:
+                // Activate the button rather than searching directly, so that
+                // it gives the same visual feedback as the default widget
+                // does on Enter.
+                gtk_widget_activate(popover->search_next_button);
+                return true;
+        default:
+                return false;
+        }
+}
+
+#if VTE_GTK == 3
+
+static gboolean
+vteapp_search_popover_entry_key_press_event_cb(GtkWidget* entry,
+                                               GdkEventKey* event,
+                                               VteappSearchPopover* popover)
+{
+        return vteapp_search_popover_handle_key(popover, event->keyval, event->state);
+}
+
+#elif VTE_GTK == 4
+
+static gboolean
+vteapp_search_popover_entry_key_pressed_cb(GtkEventControllerKey* controller,
+                                           unsigned keyval,
+                                           unsigned keycode,
+                                           GdkModifierType modifiers,
+                                           VteappSearchPopover* popover)
+{
+        return vteapp_search_popover_handle_key(popover, keyval, modifiers);
+}
+
+#endif /* VTE_GTK */
 
 G_DEFINE_TYPE(VteappSearchPopover, vteapp_search_popover, GTK_TYPE_POPOVER)
 
@@ -1906,6 +1975,18 @@ vteapp_search_popover_init(VteappSearchPopover* popover)
 
         g_signal_connect_swapped(popover->search_next_button,"clicked", G_CALLBACK(vteapp_search_popover_search_forward), popover);
         g_signal_connect_swapped(popover->search_prev_button,"clicked", G_CALLBACK(vteapp_search_popover_search_backward), popover);
+
+        /* Make Enter in the search entry search backward */
+        gtk_popover_set_default_widget(GTK_POPOVER(popover), popover->search_prev_button);
+
+#if VTE_GTK == 3
+        g_signal_connect(popover->search_entry, "key-press-event", G_CALLBACK(vteapp_search_popover_entry_key_press_event_cb), popover);
+#elif VTE_GTK == 4
+        auto controller = vte::glib::take_ref(gtk_event_controller_key_new());
+        gtk_event_controller_set_propagation_phase(controller.get(), GTK_PHASE_CAPTURE);
+        g_signal_connect(controller.get(), "key-pressed", G_CALLBACK(vteapp_search_popover_entry_key_pressed_cb), popover);
+        gtk_widget_add_controller(popover->search_entry, controller.release());
+#endif /* VTE_GTK */
 
         g_signal_connect_swapped(popover->match_case_checkbutton,"toggled", G_CALLBACK(vteapp_search_popover_update_regex), popover);
         g_signal_connect_swapped(popover->entire_word_checkbutton,"toggled", G_CALLBACK(vteapp_search_popover_update_regex), popover);
@@ -1946,11 +2027,23 @@ vteapp_search_popover_set_property(GObject* object,
 }
 
 static void
+vteapp_search_popover_constructed(GObject* object)
+{
+        VteappSearchPopover* popover = VTEAPP_SEARCH_POPOVER(object);
+
+        G_OBJECT_CLASS(vteapp_search_popover_parent_class)->constructed(object);
+
+        // This is checked by default, so apply it directly
+        vteapp_search_popover_wrap_around_toggled(popover->wrap_around_checkbutton, popover);
+}
+
+static void
 vteapp_search_popover_class_init(VteappSearchPopoverClass* klass)
 {
         GObjectClass* gobject_class = G_OBJECT_CLASS(klass);
         gobject_class->finalize = vteapp_search_popover_finalize;
         gobject_class->set_property = vteapp_search_popover_set_property;
+        gobject_class->constructed = vteapp_search_popover_constructed;
 
         search_popover_pspecs[SEARCH_POPOVER_PROP_TERMINAL] =
                 g_param_spec_object("terminal", nullptr, nullptr,
@@ -3007,9 +3100,9 @@ static char const* const builtin_dingus[] = {
         nullptr,
 };
 
-/* Just some arbitrary minimum values */
-#define MIN_COLUMNS (16)
-#define MIN_ROWS    (2)
+/* Minimum values following the VTE widget's minimums, as per https://gitlab.gnome.org/GNOME/gnome-terminal/-/issues/8158 */
+#define MIN_COLUMNS (8)
+#define MIN_ROWS    (1)
 
 static void
 vteapp_window_add_dingus(VteappWindow* window,
@@ -3392,6 +3485,12 @@ static bool
 vteapp_window_tick(VteappWindow* window,
                    GError** error)
 {
+        // First send some queries, see issue
+        // https://gitlab.gnome.org/GNOME/vte/-/work_items/2952
+        constexpr auto query = "\eP+q6b62;6b44\e\\"sv; // XTERM_RQTCAP for "kb" and "kD"
+        vte_terminal_feed(window->terminal, query.data(), query.size());
+
+        // Tick tock tick tock
         g_timeout_add_seconds(1, (GSourceFunc) tick_cb, window);
         return true;
 }
@@ -3406,7 +3505,7 @@ vteapp_window_launch(VteappWindow* window)
                 rv = vteapp_window_launch_argv(window, options.exec_argv, error);
         else if (options.command != nullptr)
                 rv = vteapp_window_launch_commandline(window, options.command, error);
-        else if (options.shell)
+        else if (options.shell && options.pty)
                 rv = vteapp_window_launch_shell(window, error);
         else if (options.pty)
                 rv = vteapp_window_fork(window, error);
@@ -4029,8 +4128,8 @@ window_progress_icon(VteappWindow* window)
 
                         if (fraction < 1.) {
                                 cairo_move_to(cr.get(), xc, yc);
-                                cairo_line_to(cr.get(), xc + radius, yc);
-                                cairo_arc_negative(cr.get(), xc, yc, radius, 0, 2 * G_PI * (1. - fraction));
+                                cairo_line_to(cr.get(), xc, yc - radius);
+                                cairo_arc(cr.get(), xc, yc, radius, - G_PI / 2.0, 2.0 * G_PI * (fraction - 0.25));
                                 cairo_line_to(cr.get(), xc, yc);
                         } else {
                                 cairo_arc(cr.get(), xc, yc, radius, 0, 2 * G_PI);

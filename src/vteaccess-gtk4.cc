@@ -450,14 +450,11 @@ vte_accessible_text_get_contents_at (GtkAccessibleText            *accessible,
 
         contents = &state->contents[state->contents_flip];
 
-        if (contents->string == nullptr) {
+        if (contents->string == nullptr ||
+            offset >= contents->n_chars) {
                 *start = 0;
                 *end = 0;
                 return nullptr;
-        }
-
-        if (offset > contents->n_chars) {
-                offset = contents->n_chars;
         }
 
         switch (granularity) {
@@ -468,7 +465,6 @@ vte_accessible_text_get_contents_at (GtkAccessibleText            *accessible,
         }
 
         case GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE: {
-                guint char_offset = *char_positions_index (&contents->characters, offset);
                 guint line;
 
                 for (line = 0;
@@ -561,10 +557,11 @@ vte_accessible_text_get_selection (GtkAccessibleText       *accessible,
         VteAccessibleText *state = vte_accessible_text_get (terminal);
 
         g_assert (VTE_IS_TERMINAL (terminal));
-        g_assert (ranges != nullptr);
 
-        *n_ranges = 0;
-        *ranges = nullptr;
+        if (n_ranges) [[likely]]
+                *n_ranges = 0;
+        if (ranges)
+                *ranges = nullptr;
 
         try {
                 auto impl = _vte_terminal_get_impl (terminal);
@@ -574,6 +571,11 @@ vte_accessible_text_get_selection (GtkAccessibleText       *accessible,
                 if (impl->m_selection_resolved.empty() ||
                     impl->m_selection[std::to_underlying(vte::platform::ClipboardType::PRIMARY)] == nullptr)
                         return FALSE;
+
+                if (n_ranges) [[likely]]
+                        *n_ranges = 1;
+                if (!ranges)
+                        return true;
 
                 auto start_column = impl->m_selection_resolved.start_column();
                 auto start_row = impl->m_selection_resolved.start_row();
@@ -586,7 +588,6 @@ vte_accessible_text_get_selection (GtkAccessibleText       *accessible,
                 range.start = gsize(start_offset);
                 range.length = gsize(end_offset - start_offset);
 
-                *n_ranges = 1;
                 *ranges = (GtkAccessibleTextRange *)g_memdup2 (&range, sizeof range);
 
                 return TRUE;
@@ -621,16 +622,17 @@ vte_accessible_text_get_attributes (GtkAccessibleText        *accessible,
         guint i;
 
         g_assert (VTE_IS_TERMINAL (accessible));
-        g_assert (ranges != nullptr);
-        g_assert (attribute_names != nullptr);
-        g_assert (attribute_values != nullptr);
 
         contents = &state->contents[state->contents_flip];
 
-        *n_ranges = 0;
-        *ranges = nullptr;
-        *attribute_names = nullptr;
-        *attribute_values = nullptr;
+        if (n_ranges) [[likely]]
+                *n_ranges = 0;
+        if (ranges)
+                *ranges = nullptr;
+        if (attribute_names)
+                *attribute_names = nullptr;
+        if (attribute_values)
+                *attribute_values = nullptr;
 
         attr = *vte_char_attr_list_get (&contents->attrs, offset);
         start = 0;
@@ -686,16 +688,22 @@ vte_accessible_text_get_attributes (GtkAccessibleText        *accessible,
         attrs[n_attrs].value = bg_color;
         n_attrs++;
 
-        *attribute_names = g_new0 (char *, n_attrs + 1);
-        *attribute_values = g_new0 (char *, n_attrs + 1);
-        *n_ranges = n_attrs;
-        *ranges = g_new (GtkAccessibleTextRange, n_attrs);
-
-        for (i = 0; i < n_attrs; i++) {
-                (*attribute_names)[i] = g_strdup (attrs[i].name);
-                (*attribute_values)[i] = g_strdup (attrs[i].value);
-                (*ranges)[i].start = range.start;
-                (*ranges)[i].length = range.length;
+        if (attribute_names) {
+                *attribute_names = g_new0 (char *, n_attrs + 1);
+                for (i = 0; i < n_attrs; i++)
+                        (*attribute_names)[i] = g_strdup (attrs[i].name);
+        }
+        if (attribute_values) {
+                *attribute_values = g_new0 (char *, n_attrs + 1);
+                for (i = 0; i < n_attrs; i++)
+                        (*attribute_values)[i] = g_strdup (attrs[i].value);
+        }
+        if (n_ranges) [[likely]]
+                *n_ranges = n_attrs;
+        if (ranges) {
+                *ranges = g_new (GtkAccessibleTextRange, n_attrs);
+                for (i = 0; i < n_attrs; i++)
+                        *(*ranges + i) = range;
         }
 
         return TRUE;
@@ -1075,7 +1083,9 @@ _vte_accessible_text_scrolled (GtkAccessibleText *accessible, long delta)
 
         if (delta > 0) {
                 /* Scrolling down: lines at the top disappeared, new lines appeared at bottom */
-                gsize lines_to_remove = MIN((gsize)delta, char_positions_get_size(&prev->linebreaks));
+                gsize n_linebreaks = char_positions_get_size (&prev->linebreaks);
+                gsize n_lines = n_linebreaks > 0 ? n_linebreaks - 1 : 0;
+                gsize lines_to_remove = MIN((gsize)delta, n_lines);
                 get_offset_for_lines (prev, 0, lines_to_remove, &start_offset, &end_offset);
                 if (end_offset > 0) {
                         /* Notify that text was removed from the beginning */
@@ -1088,13 +1098,17 @@ _vte_accessible_text_scrolled (GtkAccessibleText *accessible, long delta)
                         nextstr = vte_accessible_text_contents_get_string (next, &nextlen);
                         prevstr = vte_accessible_text_contents_get_string (prev, &prevlen);
                         gsize after_scroll_offset = *char_positions_index(&prev->linebreaks, lines_to_remove);
-                        gsize byte_offset = *char_positions_index(&prev->characters, after_scroll_offset);
+                        gsize byte_offset = after_scroll_offset < prev->n_chars
+                                ? *char_positions_index (&prev->characters, after_scroll_offset)
+                                : prev->n_bytes;
                         const char *prevc = prevstr + byte_offset;
                         const char *nextc = nextstr;
                         gsize diff_start_offset = 0;
+                        gsize prev_chars_remaining = prev->n_chars - after_scroll_offset;
 
                         /* Find the beginning of changes */
-                        while ((diff_start_offset < prev->n_chars) && (diff_start_offset < next->n_chars)) {
+                        while ((diff_start_offset < prev_chars_remaining) &&
+                               (diff_start_offset < next->n_chars)) {
                                 gunichar prevch = g_utf8_get_char (prevc);
                                 gunichar nextch = g_utf8_get_char (nextc);
 
@@ -1115,7 +1129,9 @@ _vte_accessible_text_scrolled (GtkAccessibleText *accessible, long delta)
                 }
         } else if (delta < 0) {
                 /* Scrolling up: lines at the bottom disappeared, new lines appeared at top */
-                gsize lines_to_remove = MIN((gsize)-delta, char_positions_get_size(&prev->linebreaks));
+                gsize n_linebreaks = char_positions_get_size (&prev->linebreaks);
+                gsize n_lines = n_linebreaks > 0 ? n_linebreaks - 1 : 0;
+                gsize lines_to_remove = MIN((gsize)-delta, n_lines);
                 if (lines_to_remove > 0 && char_positions_get_size(&prev->linebreaks) > 0) {
                         /* Find how many characters were in the removed lines from bottom */
                         gsize start_remove = char_positions_get_size(&prev->linebreaks) - lines_to_remove - 1;

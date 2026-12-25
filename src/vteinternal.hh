@@ -309,7 +309,7 @@ protected:
                 eUNDERLINE
         };
 
-        /* NOTE: This needs to be kept in sync with the public VteEraseMode enum */
+        /* NOTE: This needs to be kept in sync with the public VteEraseBinding enum */
         enum EraseMode {
                 eAUTO,
                 eASCII_BACKSPACE,
@@ -993,12 +993,6 @@ public:
                 // FIXME: need to start processing
         }
 
-        void reset_termprops()
-        {
-                m_termprops.reset_all();
-                m_pending_changes |= std::to_underlying(PendingChanges::TERMPROPS);
-        }
-
         bool m_enable_legacy_osc777{false};
 
         bool set_enable_legacy_osc777(bool enable) noexcept
@@ -1374,9 +1368,17 @@ public:
         void im_update_cursor();
 
         void reset_graphics_color_registers();
-        void reset(bool clear_tabstops,
-                   bool clear_history,
-                   bool from_api = false);
+
+        enum class ResetType {
+                DECSTR, // soft reset
+                RIS,    // hard reset
+                DECSR,  // secure reset
+
+                API,       // hard reset from API
+                API_NOCLS, // hard reset from API, no clear screen
+        };
+
+        void reset(ResetType type);
         void reset_decoder();
 
         void feed(std::string_view const& data,
@@ -1503,7 +1505,7 @@ public:
         void emit_eof();
         void emit_selection_changed();
         void queue_adjustment_changed();
-        void queue_adjustment_value_changed(double v);
+        void queue_adjustment_value_changed(double v, bool force = false);
         void queue_adjustment_value_changed_clamped(double v);
         void adjust_adjustments();
         void adjust_adjustments_full();
@@ -1787,6 +1789,12 @@ public:
                                size_t& normal_length,
                                bool& suppress_alt_esc,
                                bool& add_modifiers);
+        void map_erase_binding_for_key(unsigned keysym,
+                                       unsigned modifiers,
+                                       char*& normal,
+                                       size_t& normal_length,
+                                       bool& suppress_alt_esc,
+                                       bool& add_modifiers);
         std::pair<bool, bool> key_event_action(vte::platform::KeyEvent const& event);
 
         bool set_enable_a11y(bool setting);

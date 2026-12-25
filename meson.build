@@ -31,7 +31,7 @@ project(
 
 c_req_std                 = 'gnu11'
 cxx_req_std               = 'gnu++23'
-gxx_req_version           = '12.1'
+gxx_req_version           = '14.1'
 clangxx_req_version       = '14.0'
 py_req_version            = '3.7'
 
@@ -43,7 +43,7 @@ gtk3_max_allowed_version  = '3.24'
 
 gtk4_req_version          = '4.14.0'
 gtk4_min_req_version      = '4.14'
-gtk4_max_allowed_version  = '4.14'
+gtk4_max_allowed_version  = '4.24'
 
 cairo_gobject_req_version = '1.0'
 cairo_req_version         = '1.0'
@@ -181,6 +181,22 @@ endif
 
 if cxx.get_id() == 'clang'
   assert(cxx.version().version_compare('>=' + clangxx_req_version), 'needs clang++ >= ' + clangxx_req_version + ' for ' + cxx_req_std + ' support')
+
+  # Even though the version check passed, clang may be using an older
+  # libstd++.  Do a minimal-effort check for that.
+  gxx_req_major_version = gxx_req_version.split('.')[0].to_int()
+
+  assert(cxx.compiles('''
+    #include <version>
+    #ifdef _GLIBCXX_RELEASE
+    #if _GLIBCXX_RELEASE < @0@
+    #error libstdc++ too old
+    #endif
+    #endif
+  '''.format(gxx_req_major_version),
+    args: [cxx_std_opt,],
+    name: 'libstdc++ version check',
+  ))
 endif
 
 have_gnu_ld = cxx.get_linker_id() == 'ld.bfd' or cxx.get_linker_id() == 'ld.gold'
@@ -672,6 +688,9 @@ pthreads_dep      = dependency('threads')
 liblz4_dep        = dependency('liblz4', version: '>=' + liblz4_req_version)
 simdutf_dep       = dependency('simdutf', version: '>=' + simdutf_req_version, required: true, default_options: simdutf_default_options)
 
+sysprof_dep       = dependency('sysprof-capture-4', required: get_option('sysprof'))
+config_h.set10('WITH_SYSPROF', sysprof_dep.found())
+
 # fmt dep needs a bit more massaging since we don't know
 # if the system fmt is a shared or static library, and in
 # the latter case if it's compiled with PIC. Since vte
@@ -845,6 +864,7 @@ output += '  GIR:          ' + get_option('gir').to_string() + '\n'
 output += '  systemd:      ' + systemd_dep.found().to_string() + '\n'
 output += '  Terminfo:     ' + get_option('terminfo').to_string() + '\n'
 output += '  SIXEL:        ' + get_option('sixel').to_string() + '\n'
+output += '  Sysprof:      ' + sysprof_dep.found().to_string() + '\n'
 output += '  Glade:        ' + get_option('glade').to_string() + '\n'
 output += '  Vala:         ' + get_option('vapi').to_string() + '\n'
 output += '\n'

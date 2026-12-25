@@ -6069,7 +6069,7 @@ Terminal::DECSR(vte::parser::Sequence const& seq)
          * param beforehand, and use send() instead of reply().
          */
         auto const token = seq.collect1(0);
-	reset(true, true);
+        reset(ResetType::DECSR);
         send(vte::parser::reply::DECSRC().append_param(token));
 }
 
@@ -6282,7 +6282,7 @@ Terminal::DECSTR(vte::parser::Sequence const& seq)
          * References: VT525
          */
 
-	reset(false, false);
+        reset(ResetType::DECSTR);
 }
 
 void
@@ -8448,7 +8448,7 @@ Terminal::RIS(vte::parser::Sequence const& seq)
          * References: ECMA-48 § 8.3.105
          */
 
-	reset(true, true);
+        reset(ResetType::RIS);
 }
 
 void
@@ -10271,13 +10271,12 @@ try
                                         char* normal = nullptr;
                                         auto len = 0uz;
                                         auto suppress = false, add_modifiers = false;
-                                        map_erase_binding(keycode == GDK_KEY_Delete ? m_delete_binding : m_backspace_binding,
-                                                          keycode == GDK_KEY_Delete ? EraseMode::eDELETE_SEQUENCE : EraseMode::eTTY,
-                                                          state,
-                                                          normal,
-                                                          len,
-                                                          suppress,
-                                                          add_modifiers);
+                                        map_erase_binding_for_key(keycode,
+                                                                  state,
+                                                                  normal,
+                                                                  len,
+                                                                  suppress,
+                                                                  add_modifiers);
                                         if (add_modifiers) {
                                                 _vte_keymap_key_add_key_modifiers(keycode,
                                                                                   state,

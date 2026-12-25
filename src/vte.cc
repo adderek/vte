@@ -39,6 +39,7 @@
 #include <glib-unix.h>
 #include <glib/gi18n-lib.h>
 
+
 #include <vte/vte.h>
 #include "vteinternal.hh"
 #include "bidi.hh"
@@ -79,6 +80,7 @@
 #include "cxx-utils.hh"
 #include "gobject-glue.hh"
 #include "color-lightness.hh"
+#include "sysprof-glue.hh"
 #include "termpropsregistry.hh"
 
 #if WITH_A11Y
@@ -1975,6 +1977,7 @@ Terminal::match_rowcol_to_offset(vte::grid::column_t column,
 		}
 	}
 
+#if VTE_DEBUG
 	_VTE_DEBUG_IF(vte::debug::category::REGEX) {
 		if (offset < 0)
                         _vte_debug_print(vte::debug::category::REGEX,
@@ -1986,6 +1989,7 @@ Terminal::match_rowcol_to_offset(vte::grid::column_t column,
                                          c, offset);
                 }
 	}
+#endif // VTE_DEBUG
 
 	/* If the pointer isn't on a matchable character, bug out. */
 	if (offset < 0) {
@@ -2044,6 +2048,7 @@ Terminal::match_rowcol_to_offset(vte::grid::column_t column,
         *sattr_ptr = sattr;
         *eattr_ptr = eattr;
 
+#if VTE_DEBUG
         _VTE_DEBUG_IF(vte::debug::category::REGEX) {
                 struct _VteCharAttributes *_sattr, *_eattr;
                 _sattr = vte_char_attr_list_get(&m_match_attributes, sattr);
@@ -2053,6 +2058,7 @@ Terminal::match_rowcol_to_offset(vte::grid::column_t column,
                                  sattr, _sattr->column, _sattr->row,
                                  eattr - 1, _eattr->column, _eattr->row);
         }
+#endif // VTE_DEBUG
 
         return true;
 }
@@ -2132,6 +2138,7 @@ Terminal::match_check_pcre(pcre2_match_data_8 *match_data,
                         continue;
                 }
 
+#if VTE_DEBUG
                 _VTE_DEBUG_IF(vte::debug::category::REGEX) {
                         gchar *result;
                         struct _VteCharAttributes *_sattr, *_eattr;
@@ -2151,6 +2158,7 @@ Terminal::match_check_pcre(pcre2_match_data_8 *match_data,
                                          offset);
                         g_free(result);
                 }
+#endif // VTE_DEBUG
 
                 /* advance position */
                 position = rm_eo;
@@ -2244,6 +2252,7 @@ Terminal::match_check_internal_pcre(vte::grid::column_t column,
                 *end = end_blank - 1;
                 *match = nullptr;
 
+#if VTE_DEBUG
                 _VTE_DEBUG_IF(vte::debug::category::REGEX) {
                         struct _VteCharAttributes *_sattr, *_eattr;
                         _sattr = vte_char_attr_list_get(&m_match_attributes, start_blank);
@@ -2253,6 +2262,7 @@ Terminal::match_check_internal_pcre(vte::grid::column_t column,
                                          start_blank, _sattr->column, _sattr->row,
                                          end_blank - 1, _eattr->column, _eattr->row);
                 }
+#endif // VTE_DEBUG
         }
 
 	return dingu_match;
@@ -2839,10 +2849,10 @@ Terminal::queue_adjustment_changed()
 }
 
 void
-Terminal::queue_adjustment_value_changed(double v)
+Terminal::queue_adjustment_value_changed(double v, bool force)
 {
         /* FIXME: do this check in pixel space? */
-	if (_vte_double_equal(v, m_screen->scroll_delta))
+	if (_vte_double_equal(v, m_screen->scroll_delta) && !force)
                 return;
 
         _vte_debug_print(vte::debug::category::ADJ,
@@ -5029,6 +5039,8 @@ Terminal::im_reset()
 void
 Terminal::process_incoming()
 {
+        VTE_SYSPROF_MARK("Input Process");
+
         _vte_debug_print(vte::debug::category::IO,
                          "Handler processing {} bytes over {} chunks",
                          m_input_bytes,
@@ -5555,6 +5567,8 @@ Terminal::pty_io_read(int const fd,
                       GIOCondition const condition,
                       int amount)
 {
+        VTE_SYSPROF_MARK("PTY Read");
+
         _vte_debug_print(vte::debug::category::IO,
                          "::pty_io_read condition {:02x}",
                          unsigned(condition));
@@ -5857,6 +5871,8 @@ bool
 Terminal::pty_io_write(int const fd,
                        GIOCondition const condition)
 {
+        VTE_SYSPROF_MARK("PTY Write");
+
         auto const count = write(fd,
                                  m_outgoing->data,
                                  _vte_byte_array_length(m_outgoing));
@@ -5894,6 +5910,8 @@ Terminal::pty_io_write(int const fd,
 void
 Terminal::send_child(std::string_view const& data)
 {
+        VTE_SYSPROF_MARK("Input Send");
+
         // FIXMEchpe remove
         if (!m_input_enabled)
                 return;
@@ -6199,8 +6217,8 @@ Terminal::map_erase_binding(EraseMode mode,
                                 normal = g_strdup_printf("%c", tio.c_cc[VERASE]);
                                 normal_length = 1;
                                 suppress_alt_esc = false;
+                                break;
                         }
-                        break;
                 } /* else: AUTO */
                 assert(auto_mode != eTTY);
                 [[fallthrough]];
@@ -6225,6 +6243,32 @@ Terminal::map_erase_binding(EraseMode mode,
                         normal[0] = '\177';
                 else if (normal[0] == '\177')
                         normal[0] = '\010';
+        }
+}
+
+void
+Terminal::map_erase_binding_for_key(unsigned keysym,
+                                    unsigned modifiers,
+                                    char*& normal,
+                                    size_t& normal_length,
+                                    bool& suppress_alt_esc,
+                                    bool& add_modifiers)
+{
+        if (keysym == GDK_KEY_Delete ||
+            keysym == GDK_KEY_KP_Delete) {
+                map_erase_binding(m_delete_binding,
+                                  EraseMode::eDELETE_SEQUENCE,
+                                  modifiers,
+                                  normal, normal_length,
+                                  suppress_alt_esc, add_modifiers);
+        } else if (keysym == GDK_KEY_BackSpace) {
+                map_erase_binding(m_backspace_binding == EraseMode::eAUTO ? EraseMode::eTTY : m_backspace_binding,
+                                  EraseMode::eASCII_BACKSPACE,
+                                  modifiers,
+                                  normal, normal_length,
+                                  suppress_alt_esc, add_modifiers);
+        } else {
+                __builtin_unreachable();
         }
 }
 
@@ -6372,6 +6416,8 @@ Terminal::key_event_action(vte::platform::KeyEvent const& event)
 bool
 Terminal::widget_key_press(vte::platform::KeyEvent const& event)
 {
+        VTE_SYSPROF_MARK("Key Press");
+
         auto handled = false;
 	char *normal = NULL;
 	gsize normal_length = 0;
@@ -6517,26 +6563,18 @@ Terminal::widget_key_press(vte::platform::KeyEvent const& event)
 		/* Map the key to a sequence name if we can. */
 		switch (event.keyval()) {
 		case GDK_KEY_BackSpace:
-                        map_erase_binding(m_backspace_binding,
-                                          ((m_backspace_binding != EraseMode::eTTY) && pty()) ? EraseMode::eTTY : EraseMode::eASCII_BACKSPACE,
-                                          m_modifiers,
-                                          normal,
-                                          normal_length,
-                                          suppress_alt_esc,
-                                          add_modifiers);
-			handled = true;
-			break;
 		case GDK_KEY_KP_Delete:
 		case GDK_KEY_Delete:
-                        map_erase_binding(m_delete_binding,
-                                          EraseMode::eDELETE_SEQUENCE,
-                                          m_modifiers,
-                                          normal,
-                                          normal_length,
-                                          suppress_alt_esc,
-                                          add_modifiers);
-                        handled = true;
+                        map_erase_binding_for_key(event.keyval(),
+                                                  m_modifiers,
+                                                  normal,
+                                                  normal_length,
+                                                  suppress_alt_esc,
+                                                  add_modifiers);
+			handled = true;
 			break;
+                default:
+                        break;
                 }
 
 		/* Try mapping to a literal or capability name. */
@@ -9380,7 +9418,7 @@ Terminal::screen_set_size(VteScreen *screen_,
 		drop3 = old_top_lines - new_top_lines;
 		drop = MIN(MIN(drop1, drop2), drop3);
 		if (drop > 0) {
-			int new_ring_next = screen_->insert_delta + m_row_count - drop;
+                        auto new_ring_next = screen_->insert_delta + m_row_count - drop;
 			_vte_debug_print(vte::debug::category::RESIZE,
 					"Dropping {} [== MIN({}, {}, {})] rows at the bottom",
                                          drop, drop1, drop2, drop3);
@@ -9868,6 +9906,9 @@ Terminal::widget_map()
 {
         m_widget_mapped = true;
         adjust_adjustments_full();
+        /* Force updating the scrollbar position:
+         * https://gitlab.gnome.org/GNOME/vte/-/work_items/2969 */
+        queue_adjustment_value_changed(m_screen->scroll_delta, true);
 }
 
 void
@@ -12235,8 +12276,7 @@ Terminal::reset_graphics_color_registers()
 
 /*
  * Terminal::reset:
- * @clear_tabstops: whether to reset tabstops
- * @clear_history: whether to empty the terminal's scrollback buffer
+ * @type:
  *
  * Resets as much of the terminal's internal state as possible, discarding any
  * unprocessed input data, resetting character attributes, cursor state,
@@ -12245,12 +12285,17 @@ Terminal::reset_graphics_color_registers()
  *
  */
 void
-Terminal::reset(bool clear_tabstops,
-                          bool clear_history,
-                          bool from_api)
+Terminal::reset(Terminal::ResetType type)
 {
+        auto const from_api = type == ResetType::API || type == ResetType::API_NOCLS;
+
         if (from_api && !m_input_enabled)
                 return;
+
+        auto const hard = type != ResetType::DECSTR;
+        auto const clear_screen =
+                type != ResetType::DECSTR &&
+                type != ResetType::API_NOCLS;
 
         auto const freezer = vte::glib::FreezeObjectNotify{m_terminal};
 
@@ -12276,12 +12321,12 @@ Terminal::reset(bool clear_tabstops,
         m_decsace_is_rectangle = false; // DECSACE defaults to STREAM
 
         /* Reset tabstops */
-        if (clear_tabstops) {
+        if (hard) {
                 m_tabstops.reset();
         }
 
         /* Window title stack */
-        if (clear_history) {
+        if (clear_screen) {
                 m_window_title_stack.clear();
         }
 
@@ -12298,7 +12343,7 @@ Terminal::reset(bool clear_tabstops,
         m_character_replacements[1] = VTE_CHARACTER_REPLACEMENT_NONE;
         m_character_replacement = &m_character_replacements[0];
 	/* Clear the scrollback buffers and reset the cursors. Switch to normal screen. */
-	if (clear_history) {
+        if (clear_screen) {
                 m_screen = &m_normal_screen;
                 m_normal_screen.scroll_delta = m_normal_screen.insert_delta =
                         m_normal_screen.row_data->reset();
@@ -12345,7 +12390,7 @@ Terminal::reset(bool clear_tabstops,
 	 * the cursor visible again. */
         reset_scrolling_region();
         /* Reset the visual bits of selection on hard reset, see bug 789954. */
-        if (clear_history) {
+        if (clear_screen) {
                 deselect_all();
                 stop_autoscroll();  /* Required before setting m_selecting to false, see #105. */
                 m_selecting = FALSE;
@@ -12388,7 +12433,21 @@ Terminal::reset(bool clear_tabstops,
         reset_graphics_color_registers();
 
         // Reset termprops
-        reset_termprops();
+        // Some termprops should not be cleared (except on DECSR),
+        // see https://gitlab.gnome.org/GNOME/vte/-/work_items/2968
+        auto const reset_flag = [type]() -> auto {
+                if (type == ResetType::DECSTR)
+                        return vte::property::Flags::NO_CLEAR_DECSTR;
+                else if (type == ResetType::RIS)
+                        return vte::property::Flags::NO_CLEAR_RIS;
+                else
+                        return vte::property::Flags::NONE;
+        }();
+
+        termprops().reset_all([reset_flag](auto const& info) constexpr noexcept -> bool {
+                return (info.flags() & reset_flag) == vte::property::Flags::NONE;
+        });
+        queue_termprops_changed();
 }
 
 void
@@ -12660,7 +12719,7 @@ Terminal::time_process_incoming()
 	g_timer_reset(process_timer);
 	process_incoming();
 	auto elapsed = g_timer_elapsed(process_timer, NULL) * 1000;
-	gssize target = VTE_MAX_PROCESS_TIME / elapsed * m_input_bytes;
+	gssize target = VTE_MAX_PROCESS_TIME / std::max(elapsed, 1e-6) * m_input_bytes;
 	m_max_input_bytes = (m_max_input_bytes + target) / 2;
 }
 
